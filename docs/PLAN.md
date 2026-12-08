@@ -1,7 +1,8 @@
 # Plan: sync page trees, not just databases
 
-Status: **proposal, awaiting review.** Nothing below is implemented. The proposed
-decisions (section 3) become entries in `docs/DECISIONS.md` once accepted.
+Status: **Phase 0 done, Phase 1 next.** D1-D8 accepted 2026-12-08 and recorded
+in `docs/DECISIONS.md`. Phase 0 results are in `docs/notion-api-facts.md`.
+Nothing is implemented yet.
 
 ## 1. Problem
 
@@ -60,9 +61,11 @@ instead of the current placeholder.
 
 1. *Walk.* Starting at the root, fetch each page's top-level children
    (`getBlockChildren`, paginated) and keep only `child_page` / `child_database`
-   blocks, in order. A `child_page` block with `has_children == false` has no
-   content, hence no subpages: skip its request. The result is a flat, ordered
-   list of nodes `{ kind, id, title, dir, filename, parent }`. Only these small
+   blocks, in order. Each `child_page` block carries the child's current title
+   and its own `last_edited_time` (Phase 0A), so change detection costs no
+   extra request; only the root needs a `GET /v1/pages/{id}`. The result is a
+   flat, ordered list of nodes
+   `{ kind, id, title, last_edited, dir, filename, parent }`. Only these small
    records are kept, not block JSON: holding every page's blocks for a 200-page
    tree would be tens of MB of Lua tables on a Kindle.
 2. *Sync.* Page nodes go through the existing `syncOnePage` (shouldSync ->
@@ -71,8 +74,10 @@ instead of the current placeholder.
 
 Walking first gives the progress text a real total, and tells the orphan check
 (Phase 5) whether the walk was complete. The cost is one duplicate request per
-*changed* page (its top level is fetched in both passes) and one request per
-non-leaf page per sync even when nothing changed.
+*changed* page (its top level is fetched in both passes), and the walk runs on
+every sync even when nothing changed: a parent's timestamp does not move when a
+child is renamed, moved in or deleted (Phase 0B), so there is no safe shortcut.
+Measured on the real knowledge base: 10 pages, 8 databases, 14 requests.
 
 **Safety limits** in a new `pagetree.lua` (same pattern as `blocktree.lua`: `api`
 injected, testable with a fake, `type(cursor) == "string"` guard): a tree depth
@@ -102,27 +107,21 @@ Each phase is one PR, tests green, linted. The feature is usable after Phase 4
 but should not be **released** before Phase 5, or the first reorder in Notion
 silently loses reading progress.
 
-### Phase 0: Verify API and KOReader assumptions (no product code)
-The design rests on facts not verified yet. Run against the real KB with your
-token from the dev machine (PowerShell `Invoke-RestMethod`, because of Zscaler)
-and record the results in `docs/notion-api-facts.md`:
-- **A.** Does a `child_page` block's `last_edited_time` change when that page's
-  *content* is edited? If yes, the walk gives every child's timestamp for free.
-  If no, each page needs a `GET /v1/pages/{id}` (+1 request per page per sync).
-- **B.** Does a parent's `last_edited_time` change when a child is added, moved
-  or renamed? If yes, a later optimisation can skip the walk for unchanged
-  parents.
-- **C.** Does `search object=page` return descendants of a shared page, and with
-  which `parent` fields? Determines the picker's root filter.
-- **D.** Can each of the KB's 8 `child_database` ids be queried with
-  Notion-Version `2022-06-28`? Multi-source databases and linked views are
-  expected to fail and must be reported, not crash.
-- **E.** Does the KOReader build on the Colorsoft have
-  `DocSettings.updateLocation`, `ReadHistory:updateItem` and
-  `ReadCollection:updateItem` (what the file manager itself uses on rename)?
-
-*Done when:* all five answered with evidence; the plan is amended where an
-answer changes it.
+### Phase 0: Verify API and KOReader assumptions -- DONE 2026-12-08
+Evidence and method in `docs/notion-api-facts.md`.
+- **A. Yes:** a `child_page` block carries the child's own `last_edited_time`,
+  so the walk yields every child's timestamp with no per-page request.
+- **B. No:** a parent's timestamp moves when a child is *created*, but not when
+  one is renamed, moved in or trashed. The walk runs every sync (section 4).
+  A moved page also keeps its own timestamp, so moves are found by path only.
+- **C. Yes:** search returns descendants of a shared page; the root filter
+  leaves exactly the workspace-level pages.
+- **D. Yes:** all 8 child databases query fine under `2022-06-28`.
+- **E. Yes:** v2026.07.1 has the rename APIs; the file manager's sequence is
+  the one to copy (Phase 5).
+- Also found: every page with content has `has_children = true`, so the planned
+  "skip childless pages" shortcut was dropped; and `last_edited_time` is rounded
+  to the minute (see Risks).
 
 ### Phase 1: Storage takes a directory, not a database name
 - `getOutputPath` / `outputExists` / `shouldSync` take a relative directory.
@@ -133,8 +132,9 @@ answer changes it.
 ### Phase 2: `pagetree.lua` walker
 - Walk as in section 4, with caps, visited set, abort, per-node error isolation
   (one failed subtree does not cost the tree).
-- *Done when:* fake-API specs cover order, leaf skip, caps, abort mid-walk,
-  failed subtree, cursor `null` sentinel, database nodes, exclusions.
+- *Done when:* fake-API specs cover order, timestamps taken from the
+  `child_page` block, caps, abort mid-walk, failed subtree, cursor `null`
+  sentinel, database nodes, exclusions.
 
 ### Phase 3: Sync loop runs page trees
 - `runSyncLoop` iterates sources (databases, then trees). Page nodes reuse
@@ -151,8 +151,11 @@ answer changes it.
 
 ### Phase 5: Renames, moves, orphans
 - Same page id at a new path: rename the file and carry KOReader's metadata
-  across (Phase 0E). A leaf gaining its first child (file -> folder) is the same
-  case.
+  across the way the file manager does (`DocSettings.updateLocation`, then
+  `ReadHistory` / `ReadCollection` `updateItem`; the `...ByPath` variants and
+  folder shortcuts for a renamed folder). Detection is by **path, never by
+  timestamp**: a moved page keeps its `last_edited_time` (Phase 0B). A leaf
+  gaining its first child (file -> folder) is the same case.
 - After a complete walk, records of this tree not seen are reported as "N pages
   no longer in Notion" (D6). Skipped if the walk was truncated or failed, or
   every cap hit would look like mass deletion.
@@ -169,16 +172,18 @@ answer changes it.
 - **Phase 7, bundle mode** (one EPUB per subtree, chapters, working internal
   links). Revive if reading Foundation-style sections across files turns out to
   be painful, or if internal links matter.
-- **Skip the walk for unchanged parents.** Revive if Phase 0B says it is safe
-  and a sync of an unchanged tree is noticeably slow.
 - **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one
   appears in a synced tree.
 
 ## 6. Risks
 
-- **Request volume.** An unchanged tree still costs about one request per
-  non-leaf page (Phase 0A may add one per page). At Notion's ~3 req/s a 40-page
-  wiki adds ~15 s. Acceptable; the optimisation is deferred, not designed out.
+- **Request volume.** An unchanged tree costs about one request per page plus
+  pagination of long pages (measured: 14 for the 10-page knowledge base, ~5 s
+  at Notion's ~3 req/s). No shortcut is safe (Phase 0B); acceptable at this
+  size, and the per-tree budget bounds the worst case.
+- **Minute-rounded timestamps (pre-existing, also affects database sync).** An
+  edit made in the same minute a sync read the page is missed until the page is
+  edited again. Out of scope for this feature; worth its own fix.
 - **Reading progress.** Every path change is a potential loss of highlights and
   position. This is why D2's cost is paid in Phase 5 before release.
 - **FAT32 path length.** Nested folders with 80-byte names add up. The walker
