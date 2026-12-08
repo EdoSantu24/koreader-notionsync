@@ -588,6 +588,36 @@ describe("resolveOrderedFilenames", function()
         end
     end)
 
+    -- Behind a prefix a reserved name is harmless, and the "_" escape would
+    -- give "01__CON", which relativeDirectory collapses to a different name.
+    it("does_not_double_the_separator_for_reserved_names", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "CON" },
+            { id = "bbbbbbbb2222", title = "lpt1" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_CON")
+        assert_eq(names["bbbbbbbb2222"], "02_lpt1")
+    end)
+
+    -- A sibling may become a folder, and every folder passes through
+    -- relativeDirectory: a name it would rewrite is a folder on disk that does
+    -- not match the name the walker recorded.
+    it("every_name_is_a_fixed_point_of_relative_directory", function()
+        local long = string.rep("图", 100)
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "CON" },
+            { id = "bbbbbbbb2222", title = "  Notes. " },
+            { id = "cccccccc3333", title = "a / b ? c" },
+            { id = "dddddddd4444", title = long },
+            { id = "eeeeeeee5555", title = long },
+            { id = "ffffffff6666", title = "" },
+            { id = "abababab7777", title = "_x_" },
+        })
+        for _, name in pairs(names) do
+            assert_eq(S:relativeDirectory(name), name)
+        end
+    end)
+
     it("gives_untitled_pages_a_name", function()
         local names = S:resolveOrderedFilenames({
             { id = "aaaaaaaa1111", title = "" },
@@ -697,5 +727,60 @@ describe("syncRecords", function()
         s.pages = {}
         s:recordSynced("p1", "T1", "a.epub", "Reading_List")
         assert_eq(s.pages["p1"].root, nil)
+    end)
+end)
+
+-- The sync loop derives each database's folder once and hands the same value
+-- to every storage call. Only the paths that need no network are exercised
+-- here: unchanged and adopted pages.
+describe("database_dir_wiring", function()
+    local Sync = h.load_plugin("main")
+
+    local function run_with(db_name, record)
+        h.Trapper.resetRecorder()
+        local storage = Storage:new("/tmp/notion_sync")
+        storage.pages = { p1 = record }
+        local asked = {}
+        storage.outputExists = function(_, _filename, dir)
+            asked[#asked + 1] = dir
+            return true
+        end
+        local api = {
+            resetRetryBudget = function() end,
+            getAllPages = function()
+                return true, { { id = "p1", last_edited_time = "T1" } }, false
+            end,
+            getPageTitle = function() return "Page" end,
+        }
+        local s = setmetatable({
+            api = api,
+            storage = storage,
+            selected_databases = { { id = "db1", name = db_name } },
+        }, { __index = Sync })
+        local stats = {
+            new = 0, updated = 0, unchanged = 0, failed = 0, truncated = 0,
+            partial = 0, page_limited = 0, failed_titles = {}, unsupported = {},
+            cancelled = false,
+        }
+        s:runSyncLoop({}, stats, nil)
+        return storage, asked, stats
+    end
+
+    it("checks_the_sanitised_database_folder", function()
+        local _, asked, stats = run_with("Q1/Q2", { last_edited = "T1", path = "x" })
+        assert_eq(stats.unchanged, 1)
+        assert_eq(asked[1], "Q1_Q2")
+    end)
+
+    it("an_empty_database_name_keeps_its_fallback_folder", function()
+        local _, asked = run_with("", { last_edited = "T1", path = "x" })
+        assert_eq(asked[1], "untitled_database")
+    end)
+
+    it("an_adopted_record_is_stamped_with_its_relative_path", function()
+        local storage = run_with("Q1/Q2", { migrated = true })
+        assert_eq(storage.pages["p1"].path, "Q1_Q2/Page.epub")
+        assert_eq(storage.pages["p1"].last_edited, "T1")
+        assert_eq(storage.pages["p1"].root, nil)
     end)
 end)

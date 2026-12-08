@@ -393,11 +393,17 @@ end
 --
 -- Titles are grouped by the stem they produce AFTER truncation to the budget,
 -- so two titles that only differ beyond it are recognised as a collision.
-local function resolve_stems(self, entries, budget)
+--
+-- `prefixed` drops the "_" that sanitizeName puts before a reserved name: behind
+-- a position prefix "CON" is no longer reserved, and keeping it would produce
+-- "01__CON", which relativeDirectory collapses to "01_CON" -- a folder name that
+-- no longer matches the one it was given. Unprefixed names keep it (D7).
+local function resolve_stems(self, entries, budget, prefixed)
     local by_stem = {}
     for _, entry in ipairs(entries) do
         local stem = self:sanitizeName(entry.title, "untitled")
         stem = truncate_utf8(stem, budget):gsub("[_%.%s]+$", "")
+        if prefixed then stem = stem:gsub("^_+", "") end
         if stem == "" then stem = "untitled" end
         by_stem[stem] = by_stem[stem] or {}
         local group = by_stem[stem]
@@ -475,7 +481,7 @@ function NotionStorage:resolveOrderedFilenames(siblings, extension)
     local kept = keyed_entries(siblings)
     local width = math.max(2, #tostring(#kept))
     -- The whole name, prefix included, stays within the byte budget.
-    local stems = resolve_stems(self, kept, MAX_NAME_BYTES - (width + 1))
+    local stems = resolve_stems(self, kept, MAX_NAME_BYTES - (width + 1), true)
 
     local names = {}
     for position, entry in ipairs(kept) do
