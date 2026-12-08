@@ -428,7 +428,14 @@ local function resolve_stems(self, entries, budget, prefixed)
                 -- Re-truncate: the suffix must not push the name over the budget.
                 local base = truncate_utf8(stem, budget - (length + 1))
                 base = base:gsub("[_%.%s]+$", "")
-                stems[entry.id] = base .. "_" .. suffixes[entry.id]
+                -- A budget too tight for any of the title leaves the id alone:
+                -- "_<id>" would become "01__<id>", which relativeDirectory
+                -- collapses to a different folder name.
+                if base == "" then
+                    stems[entry.id] = suffixes[entry.id]
+                else
+                    stems[entry.id] = base .. "_" .. suffixes[entry.id]
+                end
             end
         end
     end

@@ -240,9 +240,18 @@ function PageTree.walk(api, storage, root_id, opts)
     node.known = true
 
     local fits = name_budget >= width + 1 + MIN_STEM_BYTES
+    -- A database also keeps room for full-length row names (D7).
+    local db_budget = math.min(name_budget, max_path - #dir - 1 - db_row_reserve(storage))
+    local db_fits = db_budget >= width + 1 + MIN_STEM_BYTES
     local pending = {}
     for _, kid in ipairs(kids) do
       local name = names[kid.id]
+      -- Shortened before anything records the name, so an excluded database
+      -- reports the same path it would sync to. Shortening keeps the unique
+      -- position prefix, so names stay distinct.
+      if kid.kind == "database" and db_fits and #name > db_budget then
+        name = storage:sanitizeName(name, name, db_budget)
+      end
       if excluded[kid.id] then
         meta.excluded[#meta.excluded + 1] = { id = kid.id, title = kid.title, path = dir .. "/" .. name }
       elseif visited[kid.id] then
@@ -264,17 +273,14 @@ function PageTree.walk(api, storage, root_id, opts)
           depth = node.depth + 1,
           children = {},
         }
-        local db_budget = math.min(name_budget, max_path - #dir - 1 - db_row_reserve(storage))
-        if kid.kind == "database" and db_budget < width + 1 + MIN_STEM_BYTES then
+        if kid.kind == "database" and not db_fits then
           meta.path_capped = true
         else
           visited[kid.id] = true
           kept = kept + 1
           node.children[#node.children + 1] = rec
           if kid.kind == "database" then
-            -- Shortening keeps the unique prefix, so names stay distinct.
-            if #name > db_budget then rec.name = storage:sanitizeName(name, name, db_budget) end
-            rec.dir = dir .. "/" .. rec.name
+            rec.dir = dir .. "/" .. name
             rec.known = true
           elseif kid.has_children == false then
             -- Known empty: a file, and no request needed to find that out.

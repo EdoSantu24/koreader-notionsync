@@ -827,4 +827,18 @@ describe("name_budgets", function()
         assert_eq(names["aaaaaaaa1111"], "01_Same_long_be_aaaaaaaa")
         assert_eq(names["bbbbbbbb2222"], "02_Same_long_be_bbbbbbbb")
     end)
+
+    -- No room for any of the title next to the id: the id stands alone rather
+    -- than leaving "01__<id>", which relativeDirectory would collapse.
+    it("resolveOrderedFilenames_drops_the_separator_when_no_title_fits", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Same long one" },
+            { id = "bbbbbbbb2222", title = "Same long two" },
+        }, "", 12)
+        assert_eq(names["aaaaaaaa1111"], "01_aaaaaaaa")
+        assert_eq(names["bbbbbbbb2222"], "02_bbbbbbbb")
+        for _, name in pairs(names) do
+            assert_eq(S:relativeDirectory(name), name)
+        end
+    end)
 end)

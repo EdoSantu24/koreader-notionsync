@@ -289,6 +289,20 @@ describe("pagetree_exclusions", function()
         assert_eq(n.found.dir, "Nordic_Solar_IT-OT_Knowledge_Base/02_Foundation")
     end)
 
+    -- Phases 5-6 match records against the excluded path, so a database
+    -- shortened to leave room for its rows must report the shortened name.
+    it("an_excluded_shortened_database_reports_its_real_path", function()
+        local function api()
+            return fake_api({
+                root = one { db("d", string.rep("Database title words ", 5)) },
+            }, { root = { title = string.rep("r", 70) } })
+        end
+        local synced = by_id((PageTree.walk(api(), S, "root"))).d.dir
+        assert_true(#synced < #(string.rep("r", 70) .. "/01_") + 80, "fixture must force shortening")
+        local _, meta = PageTree.walk(api(), S, "root", { excluded = { d = true } })
+        assert_eq(meta.excluded[1].path, synced)
+    end)
+
     it("an_excluded_database_is_dropped", function()
         local nodes = PageTree.walk(kb_api(), S, "root", { excluded = { concepts = true } })
         assert_eq(by_id(nodes).concepts, nil)
