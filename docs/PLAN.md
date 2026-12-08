@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-1 done, Phase 2 next.** D1-D8 accepted 2026-12-08 and
+Status: **Phases 0-2 done, Phase 3 next.** D1-D8 accepted 2026-12-08 and
 recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
@@ -135,12 +135,34 @@ Evidence and method in `docs/notion-api-facts.md`.
   written before Phase 1 hold a bare filename in `path`; Phase 5 must not read
   that as a move.
 
-### Phase 2: `pagetree.lua` walker
+### Phase 2: `pagetree.lua` walker -- DONE 2026-12-08
 - Walk as in section 4, with caps, visited set, abort, per-node error isolation
   (one failed subtree does not cost the tree).
 - *Done when:* fake-API specs cover order, timestamps taken from the
   `child_page` block, caps, abort mid-walk, failed subtree, cursor `null`
   sentinel, database nodes, exclusions.
+- Notes for later phases:
+  - `PageTree.walk(api, storage, root_id, opts) -> nodes, meta`. A page node's
+    EPUB is `dir/filename`; a database node has only `dir`, the folder for its
+    rows. Needs `api:getPage` (added) for the root.
+  - The root is always a folder (`<Root>/00_<Root>.epub`), so a first subpage
+    does not move its book. It is unprefixed at the top of `save_dir`, so it
+    can share a name with a directly selected database's folder: Phase 3 must
+    detect that.
+  - A page is emitted only once its shape is known (listed in full, or
+    `has_children = false`). A failed, over-budget or aborted listing drops the
+    page and its subtree rather than guessing "file", which would move its book
+    next run. `meta.complete` is false after any cap, error or abort; Phase 5's
+    orphan check must require it.
+  - Pages at `max_depth` are still listed (one request each) so they are laid
+    out as the folders they are; only their children are dropped.
+  - Excluded children keep their number, leaving a gap, so toggling an
+    exclusion never renames siblings. The walk never sees an excluded subtree's
+    ids: `meta.excluded[i].path` (no extension) is the prefix Phases 5-6 must
+    match records against so they are not reported as orphans.
+  - Path length: see Risks. Shortening depends on ancestors' name lengths, so
+    renaming a long ancestor can also rename shortened descendants; Phase 5
+    sees that as part of the same move.
 
 ### Phase 3: Sync loop runs page trees
 - `runSyncLoop` iterates sources (databases, then trees). Page nodes reuse
@@ -192,5 +214,12 @@ Evidence and method in `docs/notion-api-facts.md`.
   edited again. Out of scope for this feature; worth its own fix.
 - **Reading progress.** Every path change is a potential loss of highlights and
   position. This is why D2's cost is paid in Phase 5 before release.
-- **FAT32 path length.** Nested folders with 80-byte names add up. The walker
-  must cap total path length and shorten deep names, with a test.
+- **FAT32 path length.** Handled in Phase 2. FAT32 limits only each name; the
+  binding limit is Windows MAX_PATH (260) when the library is copied off over
+  USB. Every path the walk produces is at most `PageTree.MAX_PATH_BYTES` (200)
+  relative to `save_dir`: a folder's children get
+  `min(80, (200 - #dir - 7) / 2)` bytes (halved because a child folder repeats
+  its stem in its `00_` file), a database also keeps 86 bytes free for
+  full-length row names (D7), and a subtree that would need a stem under 16
+  bytes is dropped and reported (`path_capped`). A `save_dir` longer than ~50
+  bytes on the Windows side can still exceed MAX_PATH.

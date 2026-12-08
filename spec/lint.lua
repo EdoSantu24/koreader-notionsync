@@ -46,6 +46,7 @@ local FILES = {
     "notionsync.koplugin/epub.lua",
     "notionsync.koplugin/xhtml.lua",
     "notionsync.koplugin/blocktree.lua",
+    "notionsync.koplugin/pagetree.lua",
     "notionsync.koplugin/imagemanager.lua",
     "notionsync.koplugin/main.lua",
     "notionsync.koplugin/storage.lua",
@@ -57,6 +58,7 @@ local FILES = {
     "spec/storage_spec.lua",
     "spec/epub_spec.lua",
     "spec/blocktree_spec.lua",
+    "spec/pagetree_spec.lua",
     "spec/api_spec.lua",
     "spec/main_spec.lua",
 }

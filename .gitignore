@@ -23,3 +23,7 @@ local_config.lua
 
 # Logs
 *.log
+
+# Local agent/review scratch
+.review/
+.agent/

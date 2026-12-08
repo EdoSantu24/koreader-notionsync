@@ -794,3 +794,51 @@ describe("database_dir_wiring", function()
         assert_eq(storage.pages["p1"].root, nil)
     end)
 end)
+
+-- Page trees shorten deep names to keep whole paths within a budget
+-- (pagetree.lua). The default must stay MAX_NAME_BYTES so database names do not
+-- change (D7).
+describe("name_budgets", function()
+    it("sanitizeName_truncates_to_max_bytes_on_a_character_boundary", function()
+        -- 读 is three bytes: a budget of 7 fits "ab" plus one character.
+        assert_eq(S:sanitizeName("ab读书笔记", "x", 7), "ab读")
+    end)
+
+    it("sanitizeName_never_exceeds_the_default_limit", function()
+        local long = string.rep("a", 200)
+        assert_eq(#S:sanitizeName(long, "x", 500), Storage.MAX_NAME_BYTES)
+        assert_eq(#S:sanitizeName(long, "x"), Storage.MAX_NAME_BYTES)
+    end)
+
+    it("resolveOrderedFilenames_bounds_names_including_the_prefix", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = string.rep("word ", 20) },
+        }, "", 20)
+        assert_eq(names["aaaaaaaa1111"], "01_word_word_word_wo")
+    end)
+
+    -- Two titles that only differ past a shortened budget still collide, and
+    -- are told apart by id rather than left identical after the prefix.
+    it("resolveOrderedFilenames_detects_collisions_within_the_budget", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Same long beginning here one" },
+            { id = "bbbbbbbb2222", title = "Same long beginning here two" },
+        }, "", 24)
+        assert_eq(names["aaaaaaaa1111"], "01_Same_long_be_aaaaaaaa")
+        assert_eq(names["bbbbbbbb2222"], "02_Same_long_be_bbbbbbbb")
+    end)
+
+    -- No room for any of the title next to the id: the id stands alone rather
+    -- than leaving "01__<id>", which relativeDirectory would collapse.
+    it("resolveOrderedFilenames_drops_the_separator_when_no_title_fits", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Same long one" },
+            { id = "bbbbbbbb2222", title = "Same long two" },
+        }, "", 12)
+        assert_eq(names["aaaaaaaa1111"], "01_aaaaaaaa")
+        assert_eq(names["bbbbbbbb2222"], "02_bbbbbbbb")
+        for _, name in pairs(names) do
+            assert_eq(S:relativeDirectory(name), name)
+        end
+    end)
+end)

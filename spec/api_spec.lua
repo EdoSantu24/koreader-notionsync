@@ -557,6 +557,17 @@ describe("titles", function()
     end)
 end)
 
+describe("getPage_endpoint", function()
+    it("gets_the_page_object", function()
+        local api = API:new("token")
+        local seen
+        api.apiCall = function(_, method, endpoint) seen = { method, endpoint } return true, {} end
+        api:getPage("abc")
+        assert_eq(seen[1], "GET")
+        assert_eq(seen[2], "/v1/pages/abc")
+    end)
+end)
+
 describe("getBlockChildren_endpoint", function()
     -- Verifies the request URL without any network: apiCall is replaced with a
     -- recorder, which is enough to pin cursor handling.

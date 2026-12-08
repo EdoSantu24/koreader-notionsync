@@ -23,6 +23,9 @@ local NotionStorage = dofile(plugin_dir .. "storage.lua")
 local NotionEpub = dofile(plugin_dir .. "epub.lua")
 local NotionXhtml = dofile(plugin_dir .. "xhtml.lua")
 local NotionBlockTree = dofile(plugin_dir .. "blocktree.lua")
+-- Loaded at startup so a broken pagetree.lua fails the plugin-load smoke test
+-- now, but not called until the sync loop runs page trees (PLAN.md Phase 3).
+local NotionPageTree = dofile(plugin_dir .. "pagetree.lua") -- luacheck: ignore 211 (unused until Phase 3)
 local ImageManager = dofile(plugin_dir .. "imagemanager.lua")
 
 local NotionSync = WidgetContainer:extend {

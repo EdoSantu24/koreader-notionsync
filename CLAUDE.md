@@ -46,6 +46,7 @@ Releases: push to `main` produces a dev artifact; pushing a `v*` tag produces a 
 
 - `api.lua` — Notion REST client (`ssl.https` + `rapidjson`). Pinned to Notion-Version `2022-06-28`.
 - `blocktree.lua` — fetches a page's block tree, recursing into children. Takes `api` as a parameter rather than requiring it, which is what makes it testable with a fake and no network.
+- `pagetree.lua` — walks a root page's `child_page` / `child_database` blocks into a flat, ordered list of `{ kind, id, title, last_edited, dir, filename, parent }` with on-device paths (caps, exclusions, path-length budget). Takes `api` and `storage` as parameters. Loaded by `main.lua` but not yet called from the sync loop (`docs/PLAN.md` Phase 3).
 - `xhtml.lua` — Notion block JSON → XHTML, plus `collectImageURLs`. Owns the escaping chokepoint and the stylesheet. Depends on `logger` only, which is what keeps it unit-testable off-device.
 - `epub.lua` — EPUB 2 assembly via KOReader's `ffi/archiver`: streams images, writes the package documents, verifies the archive.
 - `imagemanager.lua` — fetches image bytes into memory (`fetch(url) -> content, content_type`). Deliberately knows nothing about the filesystem.
