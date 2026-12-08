@@ -1,0 +1,190 @@
+# Plan: sync page trees, not just databases
+
+Status: **Phase 0 done, Phase 1 next.** D1-D8 accepted 2026-12-08 and recorded
+in `docs/DECISIONS.md`. Phase 0 results are in `docs/notion-api-facts.md`.
+Nothing is implemented yet.
+
+## 1. Problem
+
+The plugin syncs only database rows. The picker searches `/v1/search` with
+`object = database` (`api.lua:190`), and every child page inside a synced page
+renders as a `[sub-page: ...]` placeholder (`xhtml.lua:531`) because
+`blocktree.lua` never recurses into `child_page` / `child_database`.
+
+A wiki-shaped workspace is therefore unreachable. The motivating case is a
+knowledge base whose root is a plain page holding 3 standalone pages ("Start
+here", "Foundation" with its own ordered subpages, "Systems: map and reading
+path") and 8 databases (Concepts, Systems, Questions, Sites, How-to, Work log,
+Sources, Glossary). Today only the 8 databases could be synced, each as an
+unrelated top-level folder, and the standalone pages not at all.
+
+**Goal:** select a page and get its whole subtree on the device, with the
+Notion hierarchy and reading order visible in KOReader's file browser, and
+optionally leave parts of the subtree out.
+
+## 2. Target result
+
+```
+notion_sync/
+  Nordic_Solar_IT-OT_Knowledge_Base/          <- selected root page
+    00_Nordic_Solar_IT-OT_Knowledge_Base.epub <- the root page's own content
+    01_Start_here.epub                        <- leaf page: a file
+    02_Foundation/                            <- page with children: a folder
+      00_Foundation.epub
+      01_1.1_The_fleet_and_its_people.epub
+      02_1.2_Anatomy_of_a_solar_plant_s_OT.epub
+    03_Concepts/                              <- child database: a folder of rows
+      <row>.epub ...                          <- named exactly as today
+    ...
+    11_Systems_map_and_reading_path.epub
+```
+
+Inside a page's EPUB, each child becomes a readable line ("-> 02_Foundation/")
+instead of the current placeholder.
+
+## 3. Proposed decisions (need your yes/no)
+
+| # | Question | Proposal | Main alternative and why not |
+| - | --- | --- | --- |
+| D1 | Shape on device | **Folder tree, one EPUB per page** | One book per tree with chapters: better reading and working internal links, but one edit rebuilds the whole tree and the KB would be a huge book. Kept as deferred Phase 7. |
+| D2 | Order | **Number prefixes from Notion's block order** (`01_`, width >= 2) | Alphabetical: no renames when you reorder, but Foundation is meant to be read in order. Cost of prefixes: reordering renames files, which Phase 5 must handle. |
+| D3 | Where a parent's own content goes | **`00_<Title>.epub` inside its folder** | Sibling file next to the folder: separates a page from its children in the listing. |
+| D4 | Selection | **Store ticked roots + *excluded* ids** | Store included ids: subpages added later would never sync. |
+| D5 | Database rows that have child pages of their own | **Stay one EPUB per row, as today** | Recursing into rows: unbounded and changes existing database output. |
+| D6 | Page deleted in Notion | **Report in the sync summary, never delete** | Auto-delete: destroys highlights and notes; consistent with `-Prune` being opt-in. |
+| D7 | Existing database-only libraries | **Byte-identical paths for selected databases** (no prefixes, same folders) | Unifying layouts would orphan every existing book. |
+| D8 | Same page reachable twice (DB selected directly *and* inside a selected tree) | **First claim in a run wins, duplicate reported** | Sync both: state is keyed by page id with one path, so the record would flip between paths every run. |
+
+## 4. How it works
+
+**Discovery, then sync (two passes per tree).**
+
+1. *Walk.* Starting at the root, fetch each page's top-level children
+   (`getBlockChildren`, paginated) and keep only `child_page` / `child_database`
+   blocks, in order. Each `child_page` block carries the child's current title
+   and its own `last_edited_time` (Phase 0A), so change detection costs no
+   extra request; only the root needs a `GET /v1/pages/{id}`. The result is a
+   flat, ordered list of nodes
+   `{ kind, id, title, last_edited, dir, filename, parent }`. Only these small
+   records are kept, not block JSON: holding every page's blocks for a 200-page
+   tree would be tens of MB of Lua tables on a Kindle.
+2. *Sync.* Page nodes go through the existing `syncOnePage` (shouldSync ->
+   blocktree -> epub) with a directory instead of a database name. Database
+   nodes go through the existing database path, rooted at their folder.
+
+Walking first gives the progress text a real total, and tells the orphan check
+(Phase 5) whether the walk was complete. The cost is one duplicate request per
+*changed* page (its top level is fetched in both passes), and the walk runs on
+every sync even when nothing changed: a parent's timestamp does not move when a
+child is renamed, moved in or deleted (Phase 0B), so there is no safe shortcut.
+Measured on the real knowledge base: 10 pages, 8 databases, 14 requests.
+
+**Safety limits** in a new `pagetree.lua` (same pattern as `blocktree.lua`: `api`
+injected, testable with a fake, `type(cursor) == "string"` guard): a tree depth
+cap, a node cap per tree, a request budget per tree, a visited-id set, and
+`should_abort` between requests. Only `child_page` and `child_database` are
+followed; `link_to_page` and mentions are not, so a cycle is impossible by
+construction and the visited set is a backstop. Hitting a cap is reported in the
+summary, never silent.
+
+**Storage.** `getOutputPath(filename, database_name)` becomes a relative directory
+path; the database case passes its sanitised name, so D7 holds by construction
+and a test asserts the old paths are unchanged. Records gain `root` (owning tree
+id) and `path` becomes relative to `save_dir`.
+
+**Settings.** A new `selected_pages` key next to `selected_databases`:
+`{ id, name, excluded = { <id> = true } }`. No migration of existing settings is
+needed.
+
+**Picker.** `/v1/search` with `object = page` returns *every* accessible page,
+database rows included. The list shows only roots: pages whose parent is not a
+database and not itself in the results. Phase 6 adds drilling into a ticked page
+to untick children.
+
+## 5. Phases
+
+Each phase is one PR, tests green, linted. The feature is usable after Phase 4
+but should not be **released** before Phase 5, or the first reorder in Notion
+silently loses reading progress.
+
+### Phase 0: Verify API and KOReader assumptions -- DONE 2026-12-08
+Evidence and method in `docs/notion-api-facts.md`.
+- **A. Yes:** a `child_page` block carries the child's own `last_edited_time`,
+  so the walk yields every child's timestamp with no per-page request.
+- **B. No:** a parent's timestamp moves when a child is *created*, but not when
+  one is renamed, moved in or trashed. The walk runs every sync (section 4).
+  A moved page also keeps its own timestamp, so moves are found by path only.
+- **C. Yes:** search returns descendants of a shared page; the root filter
+  leaves exactly the workspace-level pages.
+- **D. Yes:** all 8 child databases query fine under `2022-06-28`.
+- **E. Yes:** v2026.07.1 has the rename APIs; the file manager's sequence is
+  the one to copy (Phase 5).
+- Also found: every page with content has `has_children = true`, so the planned
+  "skip childless pages" shortcut was dropped; and `last_edited_time` is rounded
+  to the minute (see Risks).
+
+### Phase 1: Storage takes a directory, not a database name
+- `getOutputPath` / `outputExists` / `shouldSync` take a relative directory.
+- `resolveOrderedFilenames(siblings)`: prefix + existing collision handling.
+- *Done when:* existing storage specs pass unchanged (D7), new specs cover
+  prefixes, width, collisions with prefixes, and UTF-8 titles.
+
+### Phase 2: `pagetree.lua` walker
+- Walk as in section 4, with caps, visited set, abort, per-node error isolation
+  (one failed subtree does not cost the tree).
+- *Done when:* fake-API specs cover order, timestamps taken from the
+  `child_page` block, caps, abort mid-walk, failed subtree, cursor `null`
+  sentinel, database nodes, exclusions.
+
+### Phase 3: Sync loop runs page trees
+- `runSyncLoop` iterates sources (databases, then trees). Page nodes reuse
+  `syncOnePage`; database nodes reuse the database body. D8 dedupe.
+- `xhtml` renders `child_page` / `child_database` as a reference to the
+  on-device name.
+- Progress text generalised (`Source 2/3`), still exactly three lines.
+- *Done when:* specs pass; on device, the KB syncs to the layout in section 2
+  and `crash.log` is clean.
+
+### Phase 4: Picker selects pages
+- "Select pages" menu entry, `selected_pages` setting, root filter from Phase 0C.
+- *Done when:* on device, the KB is listed, ticking it and syncing works.
+
+### Phase 5: Renames, moves, orphans
+- Same page id at a new path: rename the file and carry KOReader's metadata
+  across the way the file manager does (`DocSettings.updateLocation`, then
+  `ReadHistory` / `ReadCollection` `updateItem`; the `...ByPath` variants and
+  folder shortcuts for a renamed folder). Detection is by **path, never by
+  timestamp**: a moved page keeps its `last_edited_time` (Phase 0B). A leaf
+  gaining its first child (file -> folder) is the same case.
+- After a complete walk, records of this tree not seen are reported as "N pages
+  no longer in Notion" (D6). Skipped if the walk was truncated or failed, or
+  every cap hit would look like mass deletion.
+- *Done when:* specs cover rename, reorder, file->folder, incomplete-walk guard;
+  on device, reordering two pages keeps reading progress.
+
+### Phase 6: Exclude subpages
+- In the picker, a ticked page opens its children with toggles (one
+  `getBlockChildren`, not a full walk); stored as `excluded`.
+- *Done when:* an excluded subtree is not walked (no requests) and is reported
+  as excluded, not orphaned.
+
+### Deferred
+- **Phase 7, bundle mode** (one EPUB per subtree, chapters, working internal
+  links). Revive if reading Foundation-style sections across files turns out to
+  be painful, or if internal links matter.
+- **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one
+  appears in a synced tree.
+
+## 6. Risks
+
+- **Request volume.** An unchanged tree costs about one request per page plus
+  pagination of long pages (measured: 14 for the 10-page knowledge base, ~5 s
+  at Notion's ~3 req/s). No shortcut is safe (Phase 0B); acceptable at this
+  size, and the per-tree budget bounds the worst case.
+- **Minute-rounded timestamps (pre-existing, also affects database sync).** An
+  edit made in the same minute a sync read the page is missed until the page is
+  edited again. Out of scope for this feature; worth its own fix.
+- **Reading progress.** Every path change is a potential loss of highlights and
+  position. This is why D2's cost is paid in Phase 5 before release.
+- **FAT32 path length.** Nested folders with 80-byte names add up. The walker
+  must cap total path length and shorten deep names, with a test.
