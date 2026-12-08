@@ -711,6 +711,9 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
 
   for db_index = 1, db_count do
     local database = self.selected_databases[db_index]
+    -- Output folder relative to save_dir. A directly selected database keeps
+    -- exactly the folder it always had (D7).
+    local dir = self.storage:sanitizeDatabaseName(database.name)
 
     if not self:tick(self:progressText(db_index, db_count, 0, 0,
       database.name, _ "Querying database..."), true) then
@@ -774,6 +777,7 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
             page = page,
             title = title,
             filename = filename,
+            dir = dir,
             database = database,
             image_manager = image_manager,
             stats = stats,
@@ -808,7 +812,7 @@ function NotionSync:syncOnePage(ctx)
 
   local last_edited = page.last_edited_time
   local should_sync, reason = self.storage:shouldSync(
-    page.id, last_edited, ctx.filename, database.name)
+    page.id, last_edited, ctx.filename, ctx.dir)
 
   if not should_sync then
     stats.unchanged = stats.unchanged + 1
@@ -816,7 +820,7 @@ function NotionSync:syncOnePage(ctx)
       -- A record migrated from the old format has no known edit time. Stamp the
       -- current one now, or it would stay unknown forever and an edit would never
       -- be detected.
-      self.storage:recordSynced(page.id, last_edited, ctx.filename)
+      self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir)
     end
     return
   end
@@ -865,7 +869,7 @@ function NotionSync:syncOnePage(ctx)
     date = page.last_edited_time,
     page_id = page.id,
     source = page.url,
-    output_path = self.storage:getOutputPath(ctx.filename, database.name),
+    output_path = self.storage:getOutputPath(ctx.filename, ctx.dir),
     image_urls = image_urls,
     fetch_image = function(url) return ctx.image_manager:fetch(url) end,
     on_progress = function()
@@ -895,7 +899,7 @@ function NotionSync:syncOnePage(ctx)
 
   if build_ok then
     -- Recorded only after the archive was written AND verified.
-    self.storage:recordSynced(page.id, last_edited, ctx.filename)
+    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir)
     if is_update then
       stats.updated = stats.updated + 1
     else

@@ -192,13 +192,15 @@ end
 -- a canonical ISO 8601 form, so there is nothing to gain from parsing it and no
 -- timezone handling to get wrong. The trade is that the same instant serialised
 -- differently reads as changed, costing one re-download.
-function NotionStorage:shouldSync(page_id, last_edited, filename, database_name)
+--
+-- `dir` is relative to save_dir, as for getOutputPath.
+function NotionStorage:shouldSync(page_id, last_edited, filename, dir)
     local record = self.pages[page_id]
     if not record then return true, "new" end
 
     -- Checked before the timestamp: a deleted book must come back even if Notion
     -- says nothing changed.
-    if not self:outputExists(filename, database_name) then
+    if not self:outputExists(filename, dir) then
         return true, "missing"
     end
 
@@ -222,10 +224,16 @@ function NotionStorage:shouldSync(page_id, last_edited, filename, database_name)
     return false, "unchanged"
 end
 
-function NotionStorage:recordSynced(page_id, last_edited, filename)
+-- `path` is stored relative to save_dir, so a moved page is detectable by path
+-- (a move does not change its last_edited_time). Records written before page
+-- trees hold a bare filename. `root` is the id of the page tree that owns the
+-- page, nil for a directly selected database; it scopes the orphan check to
+-- one tree.
+function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root)
     self.pages[page_id] = {
         last_edited = last_edited,
-        path = filename,
+        path = self:relativePath(filename, dir),
+        root = root,
         synced_at = os.time(),
     }
     self.state_dirty = true
@@ -322,17 +330,38 @@ function NotionStorage:sanitizeDatabaseName(database_name)
     return self:sanitizeName(database_name, "untitled_database")
 end
 
-function NotionStorage:getDatabaseDirectory(database_name)
-    -- Get the path to the database-specific subdirectory
-    local safe_name = self:sanitizeDatabaseName(database_name)
-    return ffiUtil.joinPath(self.sync_dir, safe_name)
+-- Normalises a directory relative to save_dir: "" is save_dir itself, and
+-- segments are "/"-separated.
+--
+-- Every segment is sanitised. Segments come from Notion titles, so this keeps
+-- every output under save_dir whatever a caller passes ("..", "a/../b", a
+-- leading "/"), and it is free for names that are already sanitised because
+-- sanitizeName is idempotent -- which is what keeps database paths unchanged
+-- (D7): the database case passes sanitizeDatabaseName(name) and gets it back.
+function NotionStorage:relativeDirectory(dir)
+    local segments = {}
+    for segment in tostring(dir or ""):gmatch("[^/]+") do
+        segments[#segments + 1] = self:sanitizeName(segment, "untitled")
+    end
+    return table.concat(segments, "/")
 end
 
-function NotionStorage:ensureDatabaseDirectory(database_name)
-    -- Create database subdirectory if it doesn't exist
-    local db_dir = self:getDatabaseDirectory(database_name)
-    self:ensureDirectory(db_dir)
-    return db_dir
+-- Absolute path of a directory relative to save_dir.
+function NotionStorage:getDirectory(dir)
+    local relative = self:relativeDirectory(dir)
+    if relative == "" then return self.sync_dir end
+    return ffiUtil.joinPath(self.sync_dir, relative)
+end
+
+function NotionStorage:getDatabaseDirectory(database_name)
+    return self:getDirectory(self:sanitizeDatabaseName(database_name))
+end
+
+-- A page's path relative to save_dir, as stored in its sync record.
+function NotionStorage:relativePath(filename, dir)
+    local relative = self:relativeDirectory(dir)
+    if relative == "" then return filename end
+    return relative .. "/" .. filename
 end
 
 -- Single-name convenience. Prefer resolveFilenames when a whole database is in
@@ -342,6 +371,62 @@ function NotionStorage:sanitizeFilename(title, extension)
     -- name that outputExists() could never match against what the builder writes.
     extension = extension or ".epub"
     return self:sanitizeName(title, "untitled") .. extension
+end
+
+-- Entries that can be keyed by id, in their original order. An entry with no id
+-- cannot be keyed in the result, and indexing a table with nil would abort the
+-- whole sync.
+local function keyed_entries(entries)
+    local kept = {}
+    for _, entry in ipairs(entries or {}) do
+        if type(entry) ~= "table" or entry.id == nil then
+            logger.warn("NotionStorage: skipping filename for an entry with no id")
+        else
+            kept[#kept + 1] = entry
+        end
+    end
+    return kept
+end
+
+-- Assigns a collision-free stem to every entry, each at most `budget` bytes.
+-- Returns a map of id -> stem.
+--
+-- Titles are grouped by the stem they produce AFTER truncation to the budget,
+-- so two titles that only differ beyond it are recognised as a collision.
+--
+-- `prefixed` drops the "_" that sanitizeName puts before a reserved name: behind
+-- a position prefix "CON" is no longer reserved, and keeping it would produce
+-- "01__CON", which relativeDirectory collapses to "01_CON" -- a folder name that
+-- no longer matches the one it was given. Unprefixed names keep it (D7).
+local function resolve_stems(self, entries, budget, prefixed)
+    local by_stem = {}
+    for _, entry in ipairs(entries) do
+        local stem = self:sanitizeName(entry.title, "untitled")
+        stem = truncate_utf8(stem, budget):gsub("[_%.%s]+$", "")
+        if prefixed then stem = stem:gsub("^_+", "") end
+        if stem == "" then stem = "untitled" end
+        by_stem[stem] = by_stem[stem] or {}
+        local group = by_stem[stem]
+        group[#group + 1] = entry
+    end
+
+    local stems = {}
+    for stem, group in pairs(by_stem) do
+        if #group == 1 then
+            stems[group[1].id] = stem
+        else
+            local suffixes, length = unique_suffixes(group)
+            logger.info("NotionStorage:", #group, "pages share the name", stem,
+                "-- adding", length, "char id suffixes")
+            for _, entry in ipairs(group) do
+                -- Re-truncate: the suffix must not push the name over the budget.
+                local base = truncate_utf8(stem, budget - (length + 1))
+                base = base:gsub("[_%.%s]+$", "")
+                stems[entry.id] = base .. "_" .. suffixes[entry.id]
+            end
+        end
+    end
+    return stems
 end
 
 -- Assigns a filename to every page in a database, resolving collisions.
@@ -361,59 +446,74 @@ end
 function NotionStorage:resolveFilenames(entries, extension)
     extension = extension or ".epub"
 
-    local by_stem = {}
-    for _, entry in ipairs(entries or {}) do
-        -- An entry with no id cannot be keyed in the result, and indexing a table
-        -- with nil would abort the whole sync.
-        if type(entry) ~= "table" or entry.id == nil then
-            logger.warn("NotionStorage: skipping filename for an entry with no id")
-        else
-            local stem = self:sanitizeName(entry.title, "untitled")
-            by_stem[stem] = by_stem[stem] or {}
-            local group = by_stem[stem]
-            group[#group + 1] = entry
-        end
-    end
-
     local names = {}
-    for stem, group in pairs(by_stem) do
-        if #group == 1 then
-            names[group[1].id] = stem .. extension
-        else
-            local suffixes, length = unique_suffixes(group)
-            logger.info("NotionStorage:", #group, "pages share the name", stem,
-                "-- adding", length, "char id suffixes")
-            for _, entry in ipairs(group) do
-                -- Re-truncate: the suffix must not push the name over the budget.
-                local base = truncate_utf8(stem, MAX_NAME_BYTES - (length + 1))
-                base = base:gsub("[_%.%s]+$", "")
-                names[entry.id] = base .. "_" .. suffixes[entry.id] .. extension
-            end
-        end
+    -- MAX_NAME_BYTES is sanitizeName's own limit, so the budget truncation in
+    -- resolve_stems is a no-op here and database names are unchanged (D7).
+    for id, stem in pairs(resolve_stems(self, keyed_entries(entries), MAX_NAME_BYTES)) do
+        names[id] = stem .. extension
     end
     return names
 end
 
+-- Assigns a filename to every child of one page tree node, prefixed with its
+-- position so KOReader's alphabetical listing shows Notion's reading order (D2):
+-- "01_Start_here", "02_Foundation", ...
+--
+-- siblings: array of { id = <notion id>, title = <raw title> } in Notion order.
+-- Returns a map of id -> name, and the prefix width.
+--
+-- Numbering starts at 1 because 0 is reserved for a parent's own content inside
+-- its folder (D3). The width is at least 2 and grows with the sibling count, and
+-- the parent's "00_" file must use the same width: with 100 children, "00_X"
+-- would sort AFTER "001_A", because "_" is a higher byte than any digit.
+--
+-- The prefix alone already makes every name distinct, but colliding titles are
+-- still id-suffixed as in resolveFilenames. That keeps each name tied to its
+-- page as well as its position, so a pure reorder can never rename one sibling
+-- onto another's old name -- even when two siblings share a title. A title
+-- change combined with a reorder can still form a rename cycle, so renames
+-- must still be prepared to go through a temporary name.
+--
+-- extension defaults to "" because a sibling may become a folder rather than a
+-- file; the caller appends ".epub" to the ones that are files.
+function NotionStorage:resolveOrderedFilenames(siblings, extension)
+    extension = extension or ""
 
--- Full path a page's EPUB should be written to, creating the per-database
--- directory if needed.
+    local kept = keyed_entries(siblings)
+    local width = math.max(2, #tostring(#kept))
+    -- The whole name, prefix included, stays within the byte budget.
+    local stems = resolve_stems(self, kept, MAX_NAME_BYTES - (width + 1), true)
+
+    local names = {}
+    for position, entry in ipairs(kept) do
+        names[entry.id] = string.format("%0" .. width .. "d_%s%s",
+            position, stems[entry.id], extension)
+    end
+    return names, width
+end
+
+
+-- Full path a page's EPUB should be written to, creating its directory (and any
+-- missing parents) if needed. `dir` is relative to save_dir; a database passes
+-- sanitizeDatabaseName(name), a page tree node its folder path.
 --
 -- Writing is the EPUB builder's job, not this module's. It used to `dofile`
 -- epub.lua on every single save -- which also re-loaded the 1212-line Markdown
 -- parser each time, around 120 compiles for a 60-page sync -- and kept a second,
 -- divergent module instance alive alongside the caller's.
--- `filename` is the already-resolved name from resolveFilenames. It is passed in
--- rather than derived here so that collision handling has the whole database in
--- view; deriving it per call could not see the clash.
-function NotionStorage:getOutputPath(filename, database_name)
-    local db_dir = self:ensureDatabaseDirectory(database_name)
-    return ffiUtil.joinPath(db_dir, filename)
+-- `filename` is the already-resolved name from resolveFilenames or
+-- resolveOrderedFilenames. It is passed in rather than derived here so that
+-- collision handling has every sibling in view; deriving it per call could not
+-- see the clash.
+function NotionStorage:getOutputPath(filename, dir)
+    local out_dir = self:getDirectory(dir)
+    self:ensureDirectory(out_dir)
+    return ffiUtil.joinPath(out_dir, filename)
 end
 
--- Whether a resolved filename already exists in the database's directory.
-function NotionStorage:outputExists(filename, database_name)
-    local db_dir = self:getDatabaseDirectory(database_name)
-    local file = io.open(ffiUtil.joinPath(db_dir, filename), "r")
+-- Whether a resolved filename already exists in a directory relative to save_dir.
+function NotionStorage:outputExists(filename, dir)
+    local file = io.open(ffiUtil.joinPath(self:getDirectory(dir), filename), "r")
     if file then
         file:close()
         return true
