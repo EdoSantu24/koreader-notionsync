@@ -438,3 +438,264 @@ describe("paths", function()
         assert_eq(S.saveMarkdown, nil)
     end)
 end)
+
+-- Page trees name siblings by position so KOReader's alphabetical listing shows
+-- Notion's reading order (D2).
+describe("resolveOrderedFilenames", function()
+    it("prefixes_siblings_in_notion_order", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Start here" },
+            { id = "bbbbbbbb2222", title = "Foundation" },
+            { id = "cccccccc3333", title = "Concepts" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_Start_here")
+        assert_eq(names["bbbbbbbb2222"], "02_Foundation")
+        assert_eq(names["cccccccc3333"], "03_Concepts")
+    end)
+
+    -- Order is the input's, not the titles': the point is reading order.
+    it("follows_input_order_not_alphabetical_order", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Zebra" },
+            { id = "bbbbbbbb2222", title = "Apple" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_Zebra")
+        assert_eq(names["bbbbbbbb2222"], "02_Apple")
+    end)
+
+    it("appends_an_extension_when_given", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Start here" },
+        }, ".epub")
+        assert_eq(names["aaaaaaaa1111"], "01_Start_here.epub")
+    end)
+
+    it("width_is_at_least_two", function()
+        local names, width = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Only" },
+        })
+        assert_eq(width, 2)
+        assert_eq(names["aaaaaaaa1111"], "01_Only")
+    end)
+
+    it("width_stays_two_for_ninety_nine_siblings", function()
+        local siblings = {}
+        for i = 1, 99 do siblings[i] = { id = string.format("%012x", i), title = "P" .. i } end
+        local names, width = S:resolveOrderedFilenames(siblings)
+        assert_eq(width, 2)
+        assert_eq(names[string.format("%012x", 99)], "99_P99")
+    end)
+
+    -- With 100 siblings two digits would not sort: "100_" < "11_".
+    it("widens_when_there_are_a_hundred_siblings", function()
+        local siblings = {}
+        for i = 1, 100 do siblings[i] = { id = string.format("%012x", i), title = "P" .. i } end
+        local names, width = S:resolveOrderedFilenames(siblings)
+        assert_eq(width, 3)
+        assert_eq(names[string.format("%012x", 1)], "001_P1")
+        assert_eq(names[string.format("%012x", 100)], "100_P100")
+    end)
+
+    it("sorted_names_reproduce_notion_order", function()
+        local siblings, ids = {}, {}
+        for i = 1, 120 do
+            ids[i] = string.format("%012x", i)
+            -- Titles chosen so that alphabetical title order is the reverse.
+            siblings[i] = { id = ids[i], title = string.char(90 - (i % 26)) .. i }
+        end
+        local names = S:resolveOrderedFilenames(siblings)
+        local sorted = {}
+        for i = 1, 120 do sorted[i] = names[ids[i]] end
+        table.sort(sorted)
+        for i = 1, 120 do assert_eq(sorted[i], names[ids[i]]) end
+    end)
+
+    -- The prefix alone would make these distinct, but the id suffix keeps a
+    -- name tied to its page, so a reorder can never rename one page onto another.
+    it("suffixes_colliding_titles_as_well_as_prefixing", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "Notes" },
+            { id = "bbbbbbbb2222", title = "Notes?" },
+            { id = "cccccccc3333", title = "Other" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_Notes_aaaaaaaa")
+        assert_eq(names["bbbbbbbb2222"], "02_Notes_bbbbbbbb")
+        assert_eq(names["cccccccc3333"], "03_Other")
+    end)
+
+    it("a_page_keeps_its_suffix_when_siblings_are_reordered", function()
+        local a = { id = "aaaaaaaa1111", title = "Notes" }
+        local b = { id = "bbbbbbbb2222", title = "Notes" }
+        local before = S:resolveOrderedFilenames({ a, b })
+        local after = S:resolveOrderedFilenames({ b, a })
+        assert_eq(before["aaaaaaaa1111"], "01_Notes_aaaaaaaa")
+        assert_eq(after["aaaaaaaa1111"], "02_Notes_aaaaaaaa")
+        assert_true(after["aaaaaaaa1111"] ~= before["bbbbbbbb2222"])
+    end)
+
+    it("keeps_prefixed_names_within_the_byte_budget", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = string.rep("x", 200) },
+        })
+        assert_eq(#names["aaaaaaaa1111"], 80)
+        assert_match(names["aaaaaaaa1111"], "^01_x+$")
+    end)
+
+    it("keeps_prefixed_and_suffixed_names_within_the_byte_budget", function()
+        local long = string.rep("x", 200)
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = long },
+            { id = "bbbbbbbb2222", title = long },
+        })
+        for _, name in pairs(names) do
+            assert_true(#name <= 80, "name too long: " .. #name)
+        end
+        assert_match(names["aaaaaaaa1111"], "^01_x+_aaaaaaaa$")
+    end)
+
+    -- Two titles that differ only beyond the shortened budget would otherwise
+    -- get the same stem with nothing to tell them apart but the prefix.
+    it("detects_collisions_created_by_the_shorter_budget", function()
+        local base = string.rep("x", 78)
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = base .. "A" },
+            { id = "bbbbbbbb2222", title = base .. "B" },
+        })
+        assert_contains(names["aaaaaaaa1111"], "aaaaaaaa")
+        assert_contains(names["bbbbbbbb2222"], "bbbbbbbb")
+    end)
+
+    it("preserves_utf8_titles", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "读书笔记" },
+            { id = "bbbbbbbb2222", title = "Café notes" },
+            { id = "cccccccc3333", title = "Проект" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_读书笔记")
+        assert_eq(names["bbbbbbbb2222"], "02_Café_notes")
+        assert_eq(names["cccccccc3333"], "03_Проект")
+    end)
+
+    it("truncates_utf8_titles_on_a_character_boundary", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = string.rep("图", 100) },
+            { id = "bbbbbbbb2222", title = string.rep("图", 100) },
+        })
+        for _, name in pairs(names) do
+            assert_true(#name <= 80, "name too long: " .. #name)
+            assert_eq(table.concat(h.util.splitToChars(name)), name,
+                "truncated name contains an invalid UTF-8 sequence")
+        end
+    end)
+
+    it("gives_untitled_pages_a_name", function()
+        local names = S:resolveOrderedFilenames({
+            { id = "aaaaaaaa1111", title = "" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_untitled")
+    end)
+
+    it("skips_entries_with_no_id_without_leaving_a_gap", function()
+        h.logger.reset()
+        local names = S:resolveOrderedFilenames({
+            { title = "No id at all" },
+            { id = "aaaaaaaa1111", title = "Good" },
+        })
+        assert_eq(names["aaaaaaaa1111"], "01_Good")
+        assert_true(h.logger.logged("warn", "no id"))
+    end)
+
+    it("handles_an_empty_list", function()
+        local names, width = S:resolveOrderedFilenames({})
+        assert_eq(next(names), nil)
+        assert_eq(width, 2)
+    end)
+end)
+
+-- Storage takes a directory relative to save_dir rather than a database name.
+describe("relativeDirectories", function()
+    -- D7: a directly selected database passes its sanitised name and must get
+    -- exactly the path it always had, or every existing book is orphaned.
+    it("database_paths_are_unchanged", function()
+        local cases = {
+            { "Reading List", "/tmp/notion_sync/Reading_List/a.epub" },
+            { "书库", "/tmp/notion_sync/书库/a.epub" },
+            { "CON", "/tmp/notion_sync/_CON/a.epub" },
+            { "", "/tmp/notion_sync/untitled_database/a.epub" },
+            { "  .Notes. ", "/tmp/notion_sync/Notes/a.epub" },
+            { "a/b", "/tmp/notion_sync/a_b/a.epub" },
+            { string.rep("d", 300), "/tmp/notion_sync/" .. string.rep("d", 80) .. "/a.epub" },
+        }
+        for _, case in ipairs(cases) do
+            local dir = S:sanitizeDatabaseName(case[1])
+            assert_eq(S:getOutputPath("a.epub", dir), case[2], case[1])
+        end
+    end)
+
+    it("nested_directories_are_joined", function()
+        assert_eq(S:getOutputPath("01_1.1_Fleet.epub", "KB/02_Foundation"),
+            "/tmp/notion_sync/KB/02_Foundation/01_1.1_Fleet.epub")
+    end)
+
+    it("an_empty_directory_is_save_dir_itself", function()
+        assert_eq(S:getOutputPath("a.epub", ""), "/tmp/notion_sync/a.epub")
+        assert_eq(S:getOutputPath("a.epub", nil), "/tmp/notion_sync/a.epub")
+    end)
+
+    -- Directory names come from Notion titles; nothing may escape save_dir.
+    it("cannot_escape_save_dir", function()
+        assert_eq(S:getOutputPath("a.epub", "../x"), "/tmp/notion_sync/untitled/x/a.epub")
+        assert_eq(S:getOutputPath("a.epub", "/etc"), "/tmp/notion_sync/etc/a.epub")
+        assert_eq(S:getOutputPath("a.epub", "a//b/"), "/tmp/notion_sync/a/b/a.epub")
+    end)
+
+    it("output_exists_looks_in_the_relative_directory", function()
+        local tmpdir = (os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"):gsub("\\", "/")
+        local s = Storage:new(tmpdir)
+        local path = tmpdir .. "/notionsync_exists_probe.epub"
+        local f = assert(io.open(path, "w"))
+        f:close()
+        assert_true(s:outputExists("notionsync_exists_probe.epub", ""))
+        assert_false(s:outputExists("notionsync_exists_probe.epub", "elsewhere"))
+        os.remove(path)
+    end)
+
+    it("should_sync_checks_the_given_directory", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        local asked
+        s.outputExists = function(_, filename, dir)
+            asked = dir .. "/" .. filename
+            return true
+        end
+        s:recordSynced("p1", "T1", "a.epub", "KB/02_Foundation", "root1")
+        assert_false(s:shouldSync("p1", "T1", "a.epub", "KB/02_Foundation"))
+        assert_eq(asked, "KB/02_Foundation/a.epub")
+    end)
+end)
+
+describe("syncRecords", function()
+    -- A move keeps a page's last_edited_time, so only the path can reveal it.
+    it("record_path_is_relative_to_save_dir", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p1", "T1", "01_Start_here.epub", "KB")
+        assert_eq(s.pages["p1"].path, "KB/01_Start_here.epub")
+        s:recordSynced("p2", "T1", "a.epub", "Reading_List")
+        assert_eq(s.pages["p2"].path, "Reading_List/a.epub")
+    end)
+
+    it("record_carries_the_owning_tree", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p1", "T1", "a.epub", "KB", "root-id")
+        assert_eq(s.pages["p1"].root, "root-id")
+    end)
+
+    it("a_database_record_has_no_root", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p1", "T1", "a.epub", "Reading_List")
+        assert_eq(s.pages["p1"].root, nil)
+    end)
+end)

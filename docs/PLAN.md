@@ -1,8 +1,8 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phase 0 done, Phase 1 next.** D1-D8 accepted 2026-12-08 and recorded
-in `docs/DECISIONS.md`. Phase 0 results are in `docs/notion-api-facts.md`.
-Nothing is implemented yet.
+Status: **Phases 0-1 done, Phase 2 next.** D1-D8 accepted 2026-12-08 and
+recorded in `docs/DECISIONS.md`. Phase 0 results are in
+`docs/notion-api-facts.md`.
 
 ## 1. Problem
 
@@ -123,11 +123,17 @@ Evidence and method in `docs/notion-api-facts.md`.
   "skip childless pages" shortcut was dropped; and `last_edited_time` is rounded
   to the minute (see Risks).
 
-### Phase 1: Storage takes a directory, not a database name
+### Phase 1: Storage takes a directory, not a database name -- DONE 2026-12-08
 - `getOutputPath` / `outputExists` / `shouldSync` take a relative directory.
 - `resolveOrderedFilenames(siblings)`: prefix + existing collision handling.
 - *Done when:* existing storage specs pass unchanged (D7), new specs cover
   prefixes, width, collisions with prefixes, and UTF-8 titles.
+- Notes for later phases: every directory segment is re-sanitised (idempotent,
+  keeps output under `save_dir`). `resolveOrderedFilenames` returns
+  `names, width` with no extension by default; Phase 2 builds D3's parent file
+  as `00_` at that **same width** (else `00_X` sorts after `001_A`). Records
+  written before Phase 1 hold a bare filename in `path`; Phase 5 must not read
+  that as a move.
 
 ### Phase 2: `pagetree.lua` walker
 - Walk as in section 4, with caps, visited set, abort, per-node error isolation
