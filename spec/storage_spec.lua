@@ -685,9 +685,19 @@ describe("relativeDirectories", function()
         local path = tmpdir .. "/notionsync_exists_probe.epub"
         local f = assert(io.open(path, "w"))
         f:close()
-        assert_true(s:outputExists("notionsync_exists_probe.epub", ""))
-        assert_false(s:outputExists("notionsync_exists_probe.epub", "elsewhere"))
+        -- Removed before any assertion can throw, so a failure leaks nothing.
+        local at_root = s:outputExists("notionsync_exists_probe.epub", "")
+        local elsewhere = s:outputExists("notionsync_exists_probe.epub", "elsewhere")
         os.remove(path)
+        assert_true(at_root)
+        assert_false(elsewhere)
+    end)
+
+    -- A real file one level down: the runner works from the repository root.
+    it("output_exists_finds_a_file_in_a_nested_directory", function()
+        local s = Storage:new(".")
+        assert_true(s:outputExists("storage.lua", "notionsync.koplugin"))
+        assert_false(s:outputExists("storage.lua", "spec"))
     end)
 
     it("should_sync_checks_the_given_directory", function()

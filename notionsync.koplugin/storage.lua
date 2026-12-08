@@ -468,10 +468,11 @@ end
 -- would sort AFTER "001_A", because "_" is a higher byte than any digit.
 --
 -- The prefix alone already makes every name distinct, but colliding titles are
--- still id-suffixed as in resolveFilenames. That keeps each name a function of
--- the page as well as its position, so after a reorder a page's new name can
--- only be occupied by a page with the same title -- never by any other sibling,
--- which is what lets renames be applied without a temporary name.
+-- still id-suffixed as in resolveFilenames. That keeps each name tied to its
+-- page as well as its position, so a pure reorder can never rename one sibling
+-- onto another's old name -- even when two siblings share a title. A title
+-- change combined with a reorder can still form a rename cycle, so renames
+-- must still be prepared to go through a temporary name.
 --
 -- extension defaults to "" because a sibling may become a folder rather than a
 -- file; the caller appends ".epub" to the ones that are files.
