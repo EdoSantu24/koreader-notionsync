@@ -35,6 +35,9 @@ local RESERVED_NAMES = {
 -- CJK character costs three. Leaves room for the extension and a collision
 -- suffix.
 local MAX_NAME_BYTES = 80
+-- Exposed so pagetree.lua can reserve room for a database's row names, which
+-- are always MAX_NAME_BYTES plus ".epub" at most (D7).
+NotionStorage.MAX_NAME_BYTES = MAX_NAME_BYTES
 
 -- Truncates to at most `budget` BYTES without splitting a UTF-8 sequence. A
 -- blind :sub() can leave half a multi-byte character behind, which is invalid on
@@ -308,7 +311,10 @@ end
 -- existing ASCII filenames byte-identical to what the old sanitiser produced --
 -- important, because a changed name means the next sync writes a new file and
 -- orphans the old one.
-function NotionStorage:sanitizeName(text, fallback)
+--
+-- max_bytes (optional, capped at MAX_NAME_BYTES) is for page trees, whose deep
+-- names are shortened to keep the whole path within a budget.
+function NotionStorage:sanitizeName(text, fallback, max_bytes)
     local safe = tostring(text or "")
     safe = safe:gsub("%s+", "_")
     safe = safe:gsub(UNSAFE_CHARS, "_")
@@ -317,7 +323,7 @@ function NotionStorage:sanitizeName(text, fallback)
     -- in particular is invalid on Windows, which matters for USB copies.
     safe = safe:gsub("^[_%.]+", ""):gsub("[_%.%s]+$", "")
 
-    safe = truncate_utf8(safe, MAX_NAME_BYTES)
+    safe = truncate_utf8(safe, math.min(max_bytes or MAX_NAME_BYTES, MAX_NAME_BYTES))
     -- Truncation can expose a new trailing separator.
     safe = safe:gsub("[_%.%s]+$", "")
 
@@ -476,13 +482,17 @@ end
 --
 -- extension defaults to "" because a sibling may become a folder rather than a
 -- file; the caller appends ".epub" to the ones that are files.
-function NotionStorage:resolveOrderedFilenames(siblings, extension)
+--
+-- max_bytes (optional, capped at MAX_NAME_BYTES) bounds each name, prefix
+-- included and extension excluded. pagetree.lua lowers it for deep folders.
+function NotionStorage:resolveOrderedFilenames(siblings, extension, max_bytes)
     extension = extension or ""
+    max_bytes = math.min(max_bytes or MAX_NAME_BYTES, MAX_NAME_BYTES)
 
     local kept = keyed_entries(siblings)
     local width = math.max(2, #tostring(#kept))
     -- The whole name, prefix included, stays within the byte budget.
-    local stems = resolve_stems(self, kept, MAX_NAME_BYTES - (width + 1), true)
+    local stems = resolve_stems(self, kept, max_bytes - (width + 1), true)
 
     local names = {}
     for position, entry in ipairs(kept) do

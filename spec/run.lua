@@ -26,6 +26,7 @@ local SPEC_FILES = {
     "spec/storage_spec.lua",
     "spec/epub_spec.lua",
     "spec/blocktree_spec.lua",
+    "spec/pagetree_spec.lua",
     "spec/api_spec.lua",
     "spec/main_spec.lua",
 }

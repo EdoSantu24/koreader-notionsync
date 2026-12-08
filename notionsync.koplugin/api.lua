@@ -309,6 +309,13 @@ function NotionAPI:getAllPages(database_id, max_items)
     return false, first_error
 end
 
+-- One page object: its title property and its own last_edited_time. Page trees
+-- need it for the root only; every other page's title and timestamp come free
+-- on the `child_page` block in its parent's children listing.
+function NotionAPI:getPage(page_id)
+    return self:apiCall("GET", "/v1/pages/" .. page_id)
+end
+
 function NotionAPI:getBlockChildren(block_id, start_cursor)
     local endpoint = "/v1/blocks/" .. block_id .. "/children?page_size=100"
     if type(start_cursor) == "string" and start_cursor ~= "" then
