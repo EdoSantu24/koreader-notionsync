@@ -159,6 +159,17 @@ describe("pagetree_layout", function()
     end)
 
     -- Only the small record survives the walk, never block JSON.
+    -- Same fallback as the root and database rows, so Phase 3 never builds a
+    -- book with an empty title.
+    it("an_untitled_child_is_named_untitled", function()
+        local page = by_id((PageTree.walk(fake_api({ root = one { cp("u", "", nil, false) } }), S, "root")))
+        assert_eq(page.u.title, "Untitled")
+        assert_eq(page.u.filename, "01_Untitled.epub")
+        local base = by_id((PageTree.walk(fake_api({ root = one { db("d", "") } }), S, "root")))
+        assert_eq(base.d.title, "Untitled")
+        assert_eq(base.d.dir, "Root/01_Untitled")
+    end)
+
     it("keeps_only_the_record_fields", function()
         local nodes = PageTree.walk(kb_api(), S, "root")
         local allowed = {
@@ -243,6 +254,19 @@ describe("pagetree_pagination", function()
 
     -- rapidjson decodes JSON null to a sentinel, not nil, so a truthiness test
     -- on next_cursor would spin until the budget ran out.
+    -- has_more says "more", but the cursor is the null sentinel: only the
+    -- type(cursor) guard stops the loop.
+    it("stops_on_a_null_sentinel_cursor_even_when_has_more", function()
+        local NULL = setmetatable({}, { __tostring = function() return "null" end })
+        local api = fake_api({
+            root = { { results = { cp("a", "A", nil, false) }, has_more = true, next_cursor = NULL } },
+        })
+        local nodes, meta = PageTree.walk(api, S, "root")
+        assert_eq(#nodes, 2)
+        assert_eq(meta.requests, 2, "a non-string cursor must end pagination")
+        assert_true(meta.complete)
+    end)
+
     it("stops_on_a_null_sentinel_cursor", function()
         local NULL = setmetatable({}, { __tostring = function() return "null" end })
         local api = fake_api({
@@ -301,6 +325,22 @@ describe("pagetree_exclusions", function()
         assert_true(#synced < #(string.rep("r", 70) .. "/01_") + 80, "fixture must force shortening")
         local _, meta = PageTree.walk(api(), S, "root", { excluded = { d = true } })
         assert_eq(meta.excluded[1].path, synced)
+    end)
+
+    -- Shortening must keep collision id suffixes, or two same-titled databases
+    -- that swap places would each be renamed onto the other's old folder.
+    it("a_shortened_database_keeps_its_collision_suffix", function()
+        local title = string.rep("Database title words ", 5)
+        local a = db("aaaaaaaa1111", title)
+        local b = db("bbbbbbbb2222", title)
+        local root = { root = { title = string.rep("r", 70) } }
+        local before = by_id((PageTree.walk(fake_api({ root = one { a, b } }, root), S, "root")))
+        local after = by_id((PageTree.walk(fake_api({ root = one { b, a } }, root), S, "root")))
+        assert_match(before.aaaaaaaa1111.dir, "_aaaaaaaa$")
+        assert_match(before.bbbbbbbb2222.dir, "_bbbbbbbb$")
+        assert_true(after.aaaaaaaa1111.dir ~= before.bbbbbbbb2222.dir, "a swap must not rename onto a sibling's old name")
+        local room = PageTree.MAX_PATH_BYTES - #before.aaaaaaaa1111.dir - 1
+        assert_true(room >= Storage.MAX_NAME_BYTES + #".epub", "rows must still fit")
     end)
 
     it("an_excluded_database_is_dropped", function()

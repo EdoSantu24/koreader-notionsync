@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-1 done, Phase 2 next.** D1-D8 accepted 2026-12-08 and
+Status: **Phases 0-2 done, Phase 3 next.** D1-D8 accepted 2026-12-08 and
 recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
@@ -135,7 +135,7 @@ Evidence and method in `docs/notion-api-facts.md`.
   written before Phase 1 hold a bare filename in `path`; Phase 5 must not read
   that as a move.
 
-### Phase 2: `pagetree.lua` walker
+### Phase 2: `pagetree.lua` walker -- DONE 2026-12-08
 - Walk as in section 4, with caps, visited set, abort, per-node error isolation
   (one failed subtree does not cost the tree).
 - *Done when:* fake-API specs cover order, timestamps taken from the

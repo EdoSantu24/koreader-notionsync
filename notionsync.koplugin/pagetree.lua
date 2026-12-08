@@ -87,10 +87,11 @@ end
 
 local function title_of(block)
   local body = block[block.type]
-  if type(body) == "table" and type(body.title) == "string" then
+  if type(body) == "table" and type(body.title) == "string" and body.title ~= "" then
     return body.title
   end
-  return ""
+  -- As api:getPageTitle / getDatabaseTitle do for the root and database rows.
+  return "Untitled"
 end
 
 -- walk(api, storage, root_id, opts) -> nodes, meta
@@ -243,14 +244,18 @@ function PageTree.walk(api, storage, root_id, opts)
     -- A database also keeps room for full-length row names (D7).
     local db_budget = math.min(name_budget, max_path - #dir - 1 - db_row_reserve(storage))
     local db_fits = db_budget >= width + 1 + MIN_STEM_BYTES
+    local short_names -- the group named at db_budget, only if a database needs it
     local pending = {}
     for _, kid in ipairs(kids) do
       local name = names[kid.id]
       -- Shortened before anything records the name, so an excluded database
-      -- reports the same path it would sync to. Shortening keeps the unique
-      -- position prefix, so names stay distinct.
+      -- reports the same path it would sync to. The whole group is renamed at
+      -- the shorter budget rather than this one name cut down, which would drop
+      -- a collision id suffix: two same-titled databases that swapped places
+      -- would then each take the other's old folder name.
       if kid.kind == "database" and db_fits and #name > db_budget then
-        name = storage:sanitizeName(name, name, db_budget)
+        short_names = short_names or storage:resolveOrderedFilenames(kids, "", db_budget)
+        name = short_names[kid.id]
       end
       if excluded[kid.id] then
         meta.excluded[#meta.excluded + 1] = { id = kid.id, title = kid.title, path = dir .. "/" .. name }
