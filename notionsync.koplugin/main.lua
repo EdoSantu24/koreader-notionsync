@@ -743,8 +743,12 @@ end
 --
 -- Ids are compared without dashes: the API returns them dashed, but a hand-
 -- edited selection or a pasted link may not be.
+local function id_key(id)
+  return (tostring(id):gsub("-", ""):lower())
+end
+
 function NotionSync:claim(run, id, title)
-  local key = tostring(id):gsub("-", ""):lower()
+  local key = id_key(id)
   if run.claimed[key] then
     logger.info("NotionSync: already synced this run, skipping:", tostring(title))
     run.stats.duplicates[#run.stats.duplicates + 1] = title
@@ -834,6 +838,12 @@ function NotionSync:syncDatabase(run, database, dir, root)
   local ok_query, pages, query_truncated =
     self.api:getAllPages(database.id, fetch_limit)
 
+  if not ok_query and not self.sync_alive then
+    -- A dismiss during a retry wait makes the query fail: the user cancelled,
+    -- the database did not fail.
+    stats.cancelled = true
+    return
+  end
   if not ok_query then
     -- A whole database dropping out is counted, not merely logged.
     logger.warn("NotionSync: query failed for", database.name, tostring(pages))
@@ -948,7 +958,10 @@ function NotionSync:syncTree(run, source)
     end,
   })
 
-  if meta.aborted then
+  -- The walk checks should_abort only between requests, so a dismiss during a
+  -- retry wait inside one shows up as a failed request instead. Either way the
+  -- user cancelled; nothing here failed.
+  if meta.aborted or not self.sync_alive then
     stats.cancelled = true
     return
   end
@@ -956,6 +969,21 @@ function NotionSync:syncTree(run, source)
     logger.warn("NotionSync: page tree unavailable:", source.name, tostring(meta.fatal))
     stats.failed = stats.failed + 1
     stats.failed_titles[#stats.failed_titles + 1] = source.name
+    return
+  end
+
+  -- A tree reached entirely by earlier sources (the same root selected twice,
+  -- or a root inside an earlier tree) writes nothing. That is a D8 duplicate,
+  -- not a folder clash, and it must not take a top-level folder name either.
+  local fresh = false
+  for _, node in ipairs(nodes) do
+    if not run.claimed[id_key(node.id)] then
+      fresh = true
+      break
+    end
+  end
+  if not fresh then
+    for _, node in ipairs(nodes) do self:claim(run, node.id, node.title) end
     return
   end
 
@@ -1059,6 +1087,12 @@ function NotionSync:syncOnePage(ctx)
     end,
   })
 
+  -- A dismiss during a retry wait fails the request that was waiting; that is a
+  -- cancellation, not a page failure.
+  if not blocks and not self.sync_alive then
+    stats.cancelled = true
+    return
+  end
   if not blocks then
     -- A failed root fetch means the page's content is unavailable. Writing a
     -- title-only EPUB and recording it as synced would freeze that emptiness in

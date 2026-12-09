@@ -827,3 +827,200 @@ describe("sync_entry_with_pages", function()
         assert_true(ran)
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- review fixes (PR #17): cancellation during a retry wait, duplicate trees
+--------------------------------------------------------------------------------
+
+-- A dismiss during an api.lua retry wait makes the waiting request fail rather
+-- than abort. That must read as the user cancelling, not as a failure.
+describe("sync_cancel_during_retry_wait", function()
+    it("reports_a_cut_short_walk_as_cancelled", function()
+        local world = kb_world()
+        world.on_get_page = function() world.syncer.sync_alive = false end
+        world.pages = {} -- the waiting request then fails
+        local _, _, stats, text = sync(world, { pages = { { id = "kb", name = "KB" } } })
+        assert_true(stats.cancelled)
+        assert_eq(stats.failed, 0)
+        assert_not_contains(text, "Failed")
+    end)
+
+    it("reports_a_cut_short_database_query_as_cancelled", function()
+        local world = { databases = {} }
+        local api = world_api(world)
+        local original = api.getAllPages
+        local s
+        api.getAllPages = function(...)
+            s.sync_alive = false
+            return original(...)
+        end
+        h.Trapper.resetRecorder()
+        h.shown = {}
+        local stats
+        s = setmetatable({
+            api = api,
+            storage = Storage:new("/tmp/notion_sync"),
+            selected_databases = { { id = "gone", name = "Gone" } },
+            selected_pages = {},
+            max_pages_per_database = 200,
+            showSyncReport = function(_, st) stats = st end,
+        }, { __index = Sync })
+        s:runSync {}
+        assert_true(stats.cancelled)
+        assert_eq(stats.failed, 0)
+    end)
+end)
+
+describe("sync_duplicate_trees", function()
+    -- Same root twice, as a hand edit might list it: D8, not a folder clash.
+    it("treats_the_same_root_selected_twice_as_a_duplicate", function()
+        local world = kb_world()
+        world.pages["K-B"] = "KB"
+        world.children["K-B"] = world.children.kb
+        local calls, _, stats = sync(world, {
+            pages = { { id = "kb", name = "KB" }, { id = "K-B", name = "KB" } },
+        })
+        assert_eq(#stats.clashes, 0)
+        assert_eq(stats.failed, 0)
+        assert_eq(count(stats.duplicates, "KB"), 1)
+        local roots = 0
+        for _, ctx in ipairs(calls) do if ctx.filename == "00_KB.epub" then roots = roots + 1 end end
+        assert_eq(roots, 1)
+    end)
+
+    -- A tree wholly inside an earlier one writes nothing, so it must not take
+    -- its folder name from a later, distinct tree.
+    it("does_not_reserve_a_folder_for_a_tree_it_did_not_sync", function()
+        local world = kb_world()
+        world.pages.p2 = "Foundation"
+        world.pages.other = "Foundation"
+        world.children.other = { page_block("o1", "Other child", false) }
+        local _, by_id, stats = sync(world, {
+            pages = {
+                { id = "kb", name = "KB" },
+                { id = "p2", name = "Foundation" },
+                { id = "other", name = "Another Foundation" },
+            },
+        })
+        assert_eq(#stats.clashes, 0)
+        assert_eq(by_id.other.dir, "Foundation")
+        assert_eq(by_id.o1.root, "other")
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- syncOnePage, for real: what a tree page and a database row end up containing
+--------------------------------------------------------------------------------
+--
+-- The recorder above stops at syncOnePage's door. These drive it through
+-- blocktree, xhtml and epub (into the fake archiver) to check that what it is
+-- handed actually reaches the book and the sync record.
+
+describe("syncOnePage_output", function()
+    local tmpdir = (os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"):gsub("\\", "/")
+    local ImageManager = h.load_plugin("imagemanager")
+
+    local function para(text)
+        return { id = "para-" .. text, type = "paragraph", has_children = false,
+            paragraph = { rich_text = { { plain_text = text } } } }
+    end
+
+    local function run_page(ctx_over, storage_setup)
+        h.archives = {}
+        h.Trapper.resetRecorder()
+        local storage = Storage:new(tmpdir)
+        storage.getOutputPath = function(_, filename)
+            return tmpdir .. "/ns_phase3_" .. filename
+        end
+        if storage_setup then storage_setup(storage) end
+        local s = setmetatable({
+            api = {
+                getBlockChildren = function()
+                    return true, { has_more = false, results = {
+                        para("Intro"),
+                        page_block("p1", "Start here", false),
+                        page_block("p9", "Left out", false),
+                    } }
+                end,
+            },
+            storage = storage,
+            max_depth = 3,
+            request_budget = 40,
+            sync_alive = true,
+        }, { __index = Sync })
+        local stats = fake_stats()
+        local ctx = {
+            page = { id = "kb", last_edited_time = EDITED },
+            title = "KB",
+            filename = "00_KB.epub",
+            dir = "KB",
+            root = "kb",
+            author = "KB",
+            references = { p1 = "01_Start_here.epub" },
+            page_index = 1,
+            page_count = 1,
+        }
+        for k, v in pairs(ctx_over or {}) do
+            if v == false then ctx[k] = nil else ctx[k] = v end
+        end
+        s:guardedSyncOnePage({ index = 1, count = 1, stats = stats, opts = {},
+            image_manager = ImageManager:new() }, ctx)
+        local writer = h.archives[#h.archives]
+        local function entry(path)
+            local e = writer and writer:entry(path)
+            return e and e.content or ""
+        end
+        return stats, storage, entry("OEBPS/content.xhtml"), entry("OEBPS/content.opf")
+    end
+
+    it("a_tree_page_references_its_synced_children", function()
+        local stats, _, xhtml = run_page()
+        assert_eq(stats.new, 1, "page should build: " .. table.concat(stats.failed_titles, ","))
+        assert_contains(xhtml, "-&gt; 01_Start_here.epub")
+        assert_contains(xhtml, "sub-page: Left out")
+    end)
+
+    it("a_tree_page_is_authored_by_its_tree_and_recorded_with_its_root", function()
+        local _, storage, _, opf = run_page()
+        assert_contains(opf, "<dc:creator>KB</dc:creator>")
+        assert_eq(storage.pages.kb.root, "kb")
+        assert_eq(storage.pages.kb.path, "KB/00_KB.epub")
+    end)
+
+    it("an_adopted_record_keeps_its_root", function()
+        local stats, storage = run_page(nil, function(storage)
+            storage.pages.kb = { migrated = true }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.unchanged, 1)
+        assert_eq(storage.pages.kb.root, "kb")
+    end)
+
+    -- D5: a row's subpages are not synced, so nothing may point at them.
+    it("a_database_row_keeps_placeholders_and_has_no_root", function()
+        local _, storage, xhtml, opf = run_page {
+            references = false, root = false, author = "Concepts",
+            dir = "Concepts", filename = "KB.epub",
+        }
+        assert_contains(xhtml, "sub-page: Start here")
+        assert_not_contains(xhtml, "-&gt;")
+        assert_contains(opf, "<dc:creator>Concepts</dc:creator>")
+        assert_eq(storage.pages.kb.root, nil)
+    end)
+
+    it("a_page_that_throws_costs_one_page", function()
+        local s = setmetatable({
+            syncOnePage = function(_, ctx)
+                if ctx.title == "Bad" then error("boom") end
+                ctx.stats.new = ctx.stats.new + 1
+            end,
+        }, { __index = Sync })
+        local stats = fake_stats()
+        local run = { index = 1, count = 1, stats = stats, opts = {} }
+        s:guardedSyncOnePage(run, { title = "Bad" })
+        s:guardedSyncOnePage(run, { title = "Good" })
+        assert_eq(stats.failed, 1)
+        assert_eq(stats.failed_titles[1], "Bad")
+        assert_eq(stats.new, 1)
+    end)
+end)
