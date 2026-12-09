@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-4 done. Phase 5 next; do not release before it.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-5 done. Phase 6 next.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -205,7 +205,7 @@ Evidence and method in `docs/notion-api-facts.md`.
     column is not synced either. Revive both if one turns up in a real tree.
   - An empty database selection is now allowed (pages-only setups).
 
-### Phase 5: Renames, moves, orphans
+### Phase 5: Renames, moves, orphans -- DONE 2026-12-09
 - Same page id at a new path: rename the file and carry KOReader's metadata
   across the way the file manager does (`DocSettings.updateLocation`, then
   `ReadHistory` / `ReadCollection` `updateItem`; the `...ByPath` variants and
@@ -217,6 +217,30 @@ Evidence and method in `docs/notion-api-facts.md`.
   every cap hit would look like mass deletion.
 - *Done when:* specs cover rename, reorder, file->folder, incomplete-walk guard;
   on device, reordering two pages keeps reading progress.
+- Built as D9-D12 (`docs/DECISIONS.md`): `relocate.lua` moves books per file
+  before anything is built (temporary name for cycles, never overwrites,
+  defers the book open in the reader); a parent's record carries a signature
+  of its references and is rebuilt when it changes; orphans are checked once
+  per run. Specs: `spec/relocate_spec.lua`, `sync_renames` and `sync_orphans`
+  in `spec/main_spec.lua`.
+- Verified on the Kindle Colorsoft: read 1.2 and highlighted it, then dragged
+  1.1 and 1.2 to the end of Foundation in Notion. The sync moved all six
+  Foundation books (a shift chain, 03..06 -> 01..04, 01/02 -> 05/06) before
+  building anything; both `.sdr` folders followed (1.2 kept its highlight and
+  11% position, 1.1 its 75%; `doc_path` updated), history points at the new
+  paths, no temporary or stale files remain, and `crash.log` has no warnings
+  or errors for the run. The two dragged pages were also rebuilt in place,
+  because an editor drag moves their timestamps (notion-api-facts.md).
+  Reviewed in Antigravity (PR #19): 11 findings, all fixed.
+- Not exercised on device: folder shortcuts (none set up), the `dir` / `hash`
+  sidecar locations (the device uses `doc`), and a book open during the sync.
+- Notes for later phases:
+  - Phase 6 must keep `meta.excluded` paths and the selection's `excluded`
+    ids flowing into `run.trees`: that is what keeps excluded subtrees out of
+    the orphan report. An excluded subtree whose ancestor is renamed is still
+    reported (D12, known limit).
+  - The first sync after upgrading rebuilds every tree parent once (no stored
+    signature yet).
 
 ### Phase 6: Exclude subpages
 - In the picker, a ticked page opens its children with toggles (one

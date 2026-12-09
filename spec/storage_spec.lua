@@ -738,6 +738,85 @@ describe("syncRecords", function()
         s:recordSynced("p1", "T1", "a.epub", "Reading_List")
         assert_eq(s.pages["p1"].root, nil)
     end)
+
+    -- Phase 5: relocate.lua points a record at its book's new path; the rest
+    -- of the record stands, because a move changes neither content nor time.
+    it("updatePath_moves_only_the_path", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p1", "T1", "01_A.epub", "KB", "kb", "sig")
+        s.state_dirty = false
+        s:updatePath("p1", "KB/02_A.epub")
+        assert_eq(s.pages.p1.path, "KB/02_A.epub")
+        assert_eq(s.pages.p1.last_edited, "T1")
+        assert_eq(s.pages.p1.root, "kb")
+        assert_eq(s.pages.p1.refs, "sig")
+        assert_true(s.state_dirty)
+        s:updatePath("nope", "x")
+        assert_eq(s.pages.nope, nil, "no record is invented")
+    end)
+
+    it("forget_drops_only_the_record", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p1", "T1", "a.epub", "KB", "kb")
+        s.state_dirty = false
+        s:forget("p1")
+        assert_eq(s.pages.p1, nil)
+        assert_true(s.state_dirty)
+    end)
+end)
+
+-- Phase 5: a parent's "-> child" lines go stale when a child is renamed,
+-- reordered, moved in or deleted, none of which moves the parent's own
+-- timestamp (notion-api-facts.md). The signature of its references does.
+describe("relinked_parents", function()
+    local function storage_with(record)
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = { p = record }
+        s.outputExists = function() return true end
+        return s
+    end
+
+    it("rebuilds_a_parent_whose_references_changed", function()
+        local s = storage_with({ last_edited = "T1", path = "KB/00_KB.epub", refs = "c=01_A.epub" })
+        local should, reason = s:shouldSync("p", "T1", "00_KB.epub", "KB", "c=02_A.epub")
+        assert_true(should)
+        assert_eq(reason, "relinked")
+    end)
+
+    it("leaves_a_parent_whose_references_are_the_same", function()
+        local s = storage_with({ last_edited = "T1", path = "KB/00_KB.epub", refs = "c=01_A.epub" })
+        local should, reason = s:shouldSync("p", "T1", "00_KB.epub", "KB", "c=01_A.epub")
+        assert_false(should)
+        assert_eq(reason, "unchanged")
+    end)
+
+    -- Written by Phases 3-4, before signatures existed: rebuilt once.
+    it("rebuilds_a_parent_recorded_without_a_signature", function()
+        local s = storage_with({ last_edited = "T1", path = "KB/00_KB.epub" })
+        local _, reason = s:shouldSync("p", "T1", "00_KB.epub", "KB", "c=01_A.epub")
+        assert_eq(reason, "relinked")
+    end)
+
+    it("a_leaf_or_row_has_no_signature_and_stays_unchanged", function()
+        local s = storage_with({ last_edited = "T1", path = "DB/a.epub" })
+        local should = s:shouldSync("p", "T1", "a.epub", "DB", nil)
+        assert_false(should)
+    end)
+
+    it("an_edit_still_reads_as_edited", function()
+        local s = storage_with({ last_edited = "T1", path = "KB/00_KB.epub", refs = "x" })
+        local _, reason = s:shouldSync("p", "T2", "00_KB.epub", "KB", "y")
+        assert_eq(reason, "edited")
+    end)
+
+    it("records_the_signature", function()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s:recordSynced("p", "T1", "00_KB.epub", "KB", "kb", "c=01_A.epub")
+        assert_eq(s.pages.p.refs, "c=01_A.epub")
+    end)
 end)
 
 -- The sync loop derives each database's folder once and hands the same value
@@ -770,7 +849,7 @@ describe("database_dir_wiring", function()
         local stats = {
             new = 0, updated = 0, unchanged = 0, failed = 0, truncated = 0,
             partial = 0, page_limited = 0, failed_titles = {}, unsupported = {},
-            cancelled = false,
+            cancelled = false, moved = 0, deferred = {}, orphans = {},
         }
         s:runSyncLoop({}, stats, nil)
         return storage, asked, stats

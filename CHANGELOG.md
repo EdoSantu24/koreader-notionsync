@@ -21,6 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that could not be listed, and pages reached twice (synced once, in the first
   place they were found). A page tree whose folder would share a name with a
   selected database's is not synced, and the summary says so.
+- **Renames keep your reading progress.** When a page is renamed, reordered or
+  moved in Notion (including a page that gains its first subpage and so becomes
+  a folder), its book is renamed or moved on the device instead of being
+  downloaded again under the new name. Reading position, highlights, notes,
+  history and collections go with it, and a folder shortcut follows a renamed
+  folder. A renamed row in a selected database is handled the same way. A book
+  open in the reader is moved at the next sync after it is closed.
+- **Deletions are reported, never carried out.** After a complete sync of a
+  page tree, pages no longer in Notion are listed in the summary as "no longer
+  in Notion, kept on device"; the books stay until you delete them. Nothing is
+  reported when the tree was only partly read (a limit hit, a failed listing).
+- A page whose subpages were renamed, reordered, added or removed is rebuilt,
+  so its `-> ...` lines name the files that are actually there.
 
 ### Changed
 
