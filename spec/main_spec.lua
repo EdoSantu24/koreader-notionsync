@@ -1041,3 +1041,166 @@ describe("sync_root_id", function()
         assert_eq(by_id.r1.root, "kb")
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- pickers (PLAN.md Phase 4)
+--------------------------------------------------------------------------------
+
+describe("page_picker", function()
+    local function root_page(id, title)
+        return { id = id, parent = { type = "workspace", workspace = true },
+            properties = title_props(title) }
+    end
+
+    -- Returns the instance, what was saved, and the last dialog shown.
+    local function open(search_result, selected)
+        h.shown = {}
+        local saved = {}
+        local s = setmetatable({
+            api = {
+                getRootPages = function() return unpack(search_result, 1, 3) end,
+                getPageTitle = NotionAPI.getPageTitle,
+            },
+            settings = {
+                saveSetting = function(_, key, value) saved[key] = value end,
+                flush = function() end,
+            },
+            selected_pages = selected or {},
+            selected_databases = {},
+        }, { __index = Sync })
+        s:showPageSelector()
+        return s, saved
+    end
+
+    local function dialog() return h.shown[#h.shown] end
+    local function labels(d)
+        local out = {}
+        for _, row in ipairs(d.buttons or {}) do out[#out + 1] = row[1].text end
+        return out
+    end
+    local function press(d, needle)
+        for _, row in ipairs(d.buttons) do
+            if row[1].text:find(needle, 1, true) and row[1].callback then
+                return row[1].callback()
+            end
+        end
+        error("no button matching " .. needle)
+    end
+
+    it("lists_root_pages_by_name", function()
+        open({ true, { root_page("b", "Zettel"), root_page("a", "Knowledge Base") }, false })
+        local l = labels(dialog())
+        assert_contains(l[1], "Knowledge Base")
+        assert_contains(l[2], "Zettel")
+        assert_eq(dialog().title, "Select Pages")
+    end)
+
+    it("saves_ticked_pages_to_selected_pages", function()
+        local s, saved = open({ true, { root_page("kb", "KB") }, false })
+        press(dialog(), "KB")
+        assert_contains(labels(dialog())[1], "✓")
+        press(dialog(), "Save")
+        assert_eq(#saved.selected_pages, 1)
+        assert_eq(saved.selected_pages[1].id, "kb")
+        assert_eq(saved.selected_pages[1].name, "KB")
+        assert_eq(s.selected_pages, saved.selected_pages)
+    end)
+
+    -- D4: exclusions belong to the selected root and must survive a re-save.
+    it("keeps_exclusions_of_a_page_left_ticked", function()
+        local _, saved = open({ true, { root_page("kb", "KB"), root_page("x", "Other") }, false },
+            { { id = "kb", name = "KB", excluded = { p1 = true } } })
+        press(dialog(), "Other")
+        press(dialog(), "Save")
+        assert_eq(#saved.selected_pages, 2)
+        assert_true(saved.selected_pages[1].excluded.p1)
+    end)
+
+    -- A hand-edited selection may hold the id undashed; it must still show ticked.
+    it("shows_a_hand_edited_selection_as_ticked", function()
+        open({ true, { root_page("ab-cd", "KB") }, false }, { { id = "ABCD", name = "KB" } })
+        assert_contains(labels(dialog())[1], "✓")
+    end)
+
+    it("can_save_an_empty_selection", function()
+        local _, saved = open({ true, { root_page("kb", "KB") }, false },
+            { { id = "kb", name = "KB" } })
+        press(dialog(), "KB")
+        press(dialog(), "Save")
+        assert_eq(#saved.selected_pages, 0)
+    end)
+
+    it("says_when_the_list_may_be_incomplete", function()
+        open({ true, { root_page("kb", "KB") }, true })
+        assert_contains(dialog().title, "incomplete")
+    end)
+
+    it("reports_a_failed_search", function()
+        open({ false, "unauthorized" })
+        assert_contains(dialog().text, "Failed to fetch pages: unauthorized")
+    end)
+
+    it("explains_an_empty_result", function()
+        open({ true, {}, false })
+        assert_contains(dialog().text, "share a page with the integration")
+    end)
+end)
+
+describe("database_picker", function()
+    -- With page trees, selecting no databases at all is a real choice.
+    it("can_save_an_empty_selection", function()
+        h.shown = {}
+        local saved = {}
+        local s = setmetatable({
+            api = {
+                getAllDatabases = function()
+                    return true, { { id = "db", title = { { plain_text = "Concepts" } } } }
+                end,
+                getDatabaseTitle = NotionAPI.getDatabaseTitle,
+            },
+            settings = {
+                saveSetting = function(_, key, value) saved[key] = value end,
+                flush = function() end,
+            },
+            selected_databases = { { id = "db", name = "Concepts" } },
+        }, { __index = Sync })
+        s:showDatabaseSelector()
+        local d = h.shown[#h.shown]
+        assert_contains(d.buttons[1][1].text, "✓ Concepts")
+        d.buttons[1][1].callback()
+        d = h.shown[#h.shown]
+        d.buttons[#d.buttons][1].callback()
+        assert_eq(#saved.selected_databases, 0)
+    end)
+end)
+
+describe("menu_labels", function()
+    local function label(over, index)
+        local s = setmetatable(over, { __index = Sync })
+        local items = {}
+        s:addToMainMenu(items)
+        for _, item in ipairs(items.notionsync.sub_item_table) do
+            if item.callback and item.text_func then
+                local text = item.text_func()
+                if text:find(index, 1, true) then return text end
+            end
+        end
+    end
+
+    it("offers_page_selection", function()
+        assert_eq(label({ selected_databases = {}, selected_pages = {} }, "Pages"),
+            "Select Pages (None selected)")
+    end)
+
+    it("names_selected_pages", function()
+        assert_eq(label({ selected_databases = {},
+            selected_pages = { { id = "kb", name = "KB" } } }, "Pages"), "Pages (KB)")
+    end)
+
+    it("counts_many_selected_databases", function()
+        local many = {}
+        for i = 1, 4 do many[i] = { id = tostring(i), name = "D" .. i } end
+        assert_eq(label({ selected_databases = many, selected_pages = {} }, "Databases"),
+            "Databases (4 selected)")
+    end)
+end)

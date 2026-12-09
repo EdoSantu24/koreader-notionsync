@@ -112,8 +112,13 @@ twice. Change detection reads each page's own `last_edited_time` instead.
 If the API rejects the sort, `getAllPages` retries once without it rather than
 losing the whole database: the sort key is an assumption, and it should not be
 fatal. `/v1/search` gets no sort at all — its options are narrow and a wrong key
-is a 400 that would break the database picker, so the picker sorts by name
-client-side.
+is a 400 that would break the pickers, so they sort by name client-side.
+
+Both pickers (databases, pages) go through one `showToggleList`. The page
+picker offers only roots (`NotionAPI.rootPages`): search returns every
+accessible page, rows and subpages included, and a root is a page whose parent
+is the workspace or is not itself among the results. An empty selection may be
+saved; `syncNow` refuses only when neither list has anything.
 
 ### Sync state
 

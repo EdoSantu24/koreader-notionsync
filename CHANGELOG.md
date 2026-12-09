@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Sync page trees.** *Select Pages* lists the pages shared with the
+  integration (top-level ones only, not every subpage and database row) and
+  syncs a ticked page with everything under it. The tree is laid out as
+  folders in Notion's reading order: `<Page>/00_<Page>.epub` holds the page
+  itself, each subpage is `01_...`, `02_...`, a subpage with its own subpages
+  becomes a folder, and a database inside the tree becomes a folder of its rows,
+  named as before. Inside a page, each subpage appears as a line naming where
+  it is on the device, such as `-> 02_Foundation/`.
+- The sync summary reports what a page tree left out: limits hit, subpages
+  that could not be listed, and pages reached twice (synced once, in the first
+  place they were found). A page tree whose folder would share a name with a
+  selected database's is not synced, and the summary says so.
+
+### Changed
+
+- The database selection can now be saved with nothing ticked, for a setup
+  that syncs only pages.
+- The progress message counts sources (selected databases and pages) as
+  "Source 2/3" instead of "Database 2/3".
+
 ### Fixed
 
 - The Notion token is no longer displayed in clear text when you open **Set Notion

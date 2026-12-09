@@ -609,3 +609,112 @@ describe("getBlockChildren_endpoint", function()
         assert_not_contains(capture("abc", "")[2], "start_cursor")
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- page picker: which pages a tree can start from (PLAN.md Phase 4, Phase 0C)
+--------------------------------------------------------------------------------
+
+describe("rootPages", function()
+    local function page(id, parent, extra)
+        local p = { id = id, parent = parent }
+        for k, v in pairs(extra or {}) do p[k] = v end
+        return p
+    end
+    local function ids(list)
+        local out = {}
+        for i, p in ipairs(list) do out[i] = p.id end
+        return table.concat(out, ",")
+    end
+
+    -- The measured workspace: search returns roots, their subpages and every
+    -- database row. Only the roots may be offered.
+    it("keeps_workspace_pages_and_drops_their_descendants_and_rows", function()
+        local roots = API.rootPages {
+            page("kb", { type = "workspace", workspace = true }),
+            page("found", { type = "page_id", page_id = "kb" }),
+            page("f1", { type = "page_id", page_id = "found" }),
+            page("row", { type = "database_id", database_id = "db" }),
+            page("row2", { type = "data_source_id", data_source_id = "ds" }),
+        }
+        assert_eq(ids(roots), "kb")
+    end)
+
+    -- A subpage shared on its own: its parent is not accessible, so it is where
+    -- a tree must start.
+    it("keeps_a_page_whose_parent_was_not_returned", function()
+        local roots = API.rootPages {
+            page("solo", { type = "page_id", page_id = "unshared" }),
+        }
+        assert_eq(ids(roots), "solo")
+    end)
+
+    -- Ids are matched however they are written.
+    it("matches_parent_ids_without_dashes_or_case", function()
+        local roots = API.rootPages {
+            page("ab-cd", { type = "workspace", workspace = true }),
+            page("child", { type = "page_id", page_id = "ABCD" }),
+        }
+        assert_eq(ids(roots), "ab-cd")
+    end)
+
+    it("drops_pages_inside_blocks", function()
+        local roots = API.rootPages {
+            page("in-column", { type = "block_id", block_id = "col" }),
+        }
+        assert_eq(#roots, 0)
+    end)
+
+    it("drops_trashed_pages", function()
+        local roots = API.rootPages {
+            page("a", { type = "workspace", workspace = true }, { archived = true }),
+            page("b", { type = "workspace", workspace = true }, { in_trash = true }),
+        }
+        assert_eq(#roots, 0)
+    end)
+
+    it("tolerates_malformed_entries", function()
+        local roots = API.rootPages { "junk", { id = "noparent" }, page(nil, { type = "workspace" }) }
+        assert_eq(#roots, 0)
+    end)
+end)
+
+describe("getRootPages", function()
+    it("searches_for_pages", function()
+        local api = API:new("token")
+        local body
+        api.apiCall = function(_, _, _, b) body = b return true, { results = {} } end
+        api:getRootPages()
+        assert_eq(body.filter.value, "page")
+        assert_eq(body.sort, nil)
+    end)
+
+    it("walks_every_cursor_page_before_filtering", function()
+        local api = API:new("token")
+        local calls = 0
+        api.apiCall = function(_, _, _, body)
+            calls = calls + 1
+            if not body.start_cursor then
+                return true, { has_more = true, next_cursor = "c2", results = {
+                    { id = "child", parent = { type = "page_id", page_id = "kb" } },
+                } }
+            end
+            return true, { has_more = false, results = {
+                { id = "kb", parent = { type = "workspace", workspace = true } },
+            } }
+        end
+        local ok, roots, truncated = api:getRootPages()
+        assert_true(ok)
+        assert_eq(calls, 2)
+        assert_eq(#roots, 1)
+        assert_eq(roots[1].id, "kb")
+        assert_false(truncated)
+    end)
+
+    it("passes_a_failure_through", function()
+        local api = API:new("token")
+        api.apiCall = function() return false, "unauthorized", 401 end
+        local ok, err = api:getRootPages()
+        assert_false(ok)
+        assert_eq(err, "unauthorized")
+    end)
+end)

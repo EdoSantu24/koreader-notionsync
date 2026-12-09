@@ -85,6 +85,17 @@ function NotionSync:init()
   self:onDispatcherRegisterActions()
 end
 
+-- Menu label for a selection: the names while they fit, else a count.
+local function selection_label(list, none, some, many)
+  if #list == 0 then return none end
+  if #list <= 3 then
+    local names = {}
+    for i, item in ipairs(list) do names[i] = item.name end
+    return T(some, table.concat(names, ", "))
+  end
+  return T(many, #list)
+end
+
 function NotionSync:onDispatcherRegisterActions()
   Dispatcher:registerAction("notion_sync_now", {
     category = "none",
@@ -115,21 +126,20 @@ function NotionSync:addToMainMenu(menu_items)
       },
       {
         text_func = function()
-          if #self.selected_databases == 0 then
-            return _ "Select Databases (None selected)"
-          elseif #self.selected_databases == 1 then
-            return T(_ "Databases (%1)", self.selected_databases[1].name)
-          elseif #self.selected_databases <= 3 then
-            local names = {}
-            for _, db in ipairs(self.selected_databases) do
-              table.insert(names, db.name)
-            end
-            return T(_ "Databases (%1)", table.concat(names, ", "))
-          else
-            return T(_ "Databases (%1 selected)", #self.selected_databases)
-          end
+          return selection_label(self.selected_databases,
+            _ "Select Databases (None selected)",
+            _ "Databases (%1)", _ "Databases (%1 selected)")
         end,
         callback = function() self:showDatabaseSelector() end,
+      },
+      {
+        -- A page and everything under it, laid out as folders (PLAN.md section 2).
+        text_func = function()
+          return selection_label(self.selected_pages,
+            _ "Select Pages (None selected)",
+            _ "Pages (%1)", _ "Pages (%1 selected)")
+        end,
+        callback = function() self:showPageSelector() end,
       },
       {
         -- Edits in Notion are picked up automatically now, so this is for
@@ -399,6 +409,83 @@ function NotionSync:showSaveDirPicker()
   UIManager:show(path_chooser)
 end
 
+-- A list of toggles in a ButtonDialog, shared by the database and page pickers.
+--
+-- spec = {
+--   title,
+--   items    = { { id, name }, ... }  what can be ticked; sorted here by name,
+--   selected = the current selection; entries are copied whole, so a page
+--              keeps its `excluded` set across a re-save,
+--   on_save  = function(selection) end,
+-- }
+--
+-- Sorted here rather than by the API: /v1/search's sort options are narrow and
+-- a wrong key is a 400 that would break the picker outright. Sorting by name
+-- costs nothing and is more useful for choosing from a list anyway.
+--
+-- An empty selection can be saved: with page trees, "no databases" is a real
+-- choice, and syncNow refuses to start only when nothing at all is selected.
+function NotionSync:showToggleList(spec)
+  table.sort(spec.items, function(a, b) return a.name < b.name end)
+
+  local chosen = {}
+  for i, entry in ipairs(spec.selected or {}) do
+    local copy = {}
+    for k, v in pairs(entry) do copy[k] = v end
+    chosen[i] = copy
+  end
+
+  -- Compared normalised: a hand-edited selection may hold an undashed id.
+  local function position(id)
+    local key = NotionAPI.idKey(id)
+    for i, entry in ipairs(chosen) do
+      if NotionAPI.idKey(entry.id) == key then return i end
+    end
+  end
+
+  local dialog
+  local function show()
+    if dialog then UIManager:close(dialog) end
+
+    -- ButtonDialog takes a 2D array: each button is a row of its own.
+    local buttons = {}
+    for _, item in ipairs(spec.items) do
+      buttons[#buttons + 1] = {
+        {
+          text = (position(item.id) and "✓ " or "   ") .. item.name,
+          callback = function()
+            local index = position(item.id)
+            if index then
+              table.remove(chosen, index)
+            else
+              chosen[#chosen + 1] = { id = item.id, name = item.name }
+            end
+            show()
+          end,
+        },
+      }
+    end
+    buttons[#buttons + 1] = { { text = "──────────", enabled = false } }
+    buttons[#buttons + 1] = {
+      {
+        text = T(_ "Save (%1 selected)", #chosen),
+        callback = function()
+          UIManager:close(dialog)
+          spec.on_save(chosen)
+        end,
+      },
+    }
+
+    dialog = ButtonDialog:new {
+      title = spec.title,
+      buttons = buttons,
+    }
+    UIManager:show(dialog)
+  end
+
+  show()
+end
+
 function NotionSync:showDatabaseSelector()
   NetworkMgr:runWhenOnline(function()
     UIManager:show(InfoMessage:new {
@@ -422,111 +509,74 @@ function NotionSync:showDatabaseSelector()
       return
     end
 
-    -- Sorted here rather than by the API: /v1/search's sort options are narrow
-    -- and a wrong key is a 400 that would break the picker outright. Sorting by
-    -- name costs nothing and is more useful for choosing from a list anyway.
-    table.sort(databases, function(a, b)
-      return self.api:getDatabaseTitle(a) < self.api:getDatabaseTitle(b)
-    end)
-
-    -- Store working copy of selections
-    local temp_selections = {}
-    for _, db in ipairs(self.selected_databases) do
-      table.insert(temp_selections, { id = db.id, name = db.name })
+    local items = {}
+    for i, db in ipairs(databases) do
+      items[i] = { id = db.id, name = self.api:getDatabaseTitle(db) }
     end
 
-    -- Helper function to check if database is in temp selections
-    local function isSelected(db_id)
-      for _, sel_db in ipairs(temp_selections) do
-        if sel_db.id == db_id then return true end
-      end
-      return false
-    end
-
-    -- Helper function to toggle database in temp selections
-    local function toggleDatabase(db_id, db_name)
-      for i, sel_db in ipairs(temp_selections) do
-        if sel_db.id == db_id then
-          table.remove(temp_selections, i)
-          return false -- now unchecked
-        end
-      end
-      table.insert(temp_selections, { id = db_id, name = db_name })
-      return true -- now checked
-    end
-
-    -- Variable to hold current dialog
-    local current_dialog
-
-    -- Function to show the selector (needs to be recursive for updates)
-    local function showSelector()
-      -- Close previous dialog if it exists
-      if current_dialog then UIManager:close(current_dialog) end
-
-      -- Build button list (ButtonDialog needs 2D array: each button is a row)
-      local buttons = {}
-
-      for _, db in ipairs(databases) do
-        local db_id = db.id
-        local db_name = self.api:getDatabaseTitle(db)
-        local selected = isSelected(db_id)
-        local check_mark = selected and "✓ " or "   "
-
-        -- Each button is wrapped in its own row
-        table.insert(buttons, {
-          {
-            text = check_mark .. db_name,
-            callback = function()
-              toggleDatabase(db_id, db_name)
-              showSelector() -- Refresh the dialog
-            end,
-          },
+    self:showToggleList {
+      title = _ "Select Databases",
+      items = items,
+      selected = self.selected_databases,
+      on_save = function(selection)
+        self.selected_databases = selection
+        self.settings:saveSetting("selected_databases", selection)
+        self.settings:flush()
+        UIManager:show(InfoMessage:new {
+          text = T(_ "Saved %1 database(s)", #selection),
+          timeout = 2,
         })
-      end
+      end,
+    }
+  end)
+end
 
-      -- Add separator and action buttons
-      table.insert(buttons, {
-        {
-          text = "──────────",
-          enabled = false,
-        },
+-- Lists only the pages a tree can start from (NotionAPI.rootPages), not the
+-- hundreds of database rows and subpages /v1/search returns with them.
+function NotionSync:showPageSelector()
+  NetworkMgr:runWhenOnline(function()
+    UIManager:show(InfoMessage:new {
+      text = _ "Fetching pages...",
+      timeout = 2,
+    })
+
+    local success, pages, truncated = self.api:getRootPages()
+    if not success then
+      UIManager:show(InfoMessage:new {
+        text = T(_ "Failed to fetch pages: %1", pages),
+        timeout = 3,
       })
-      table.insert(buttons, {
-        {
-          text = T(_ "Save (%1 selected)", #temp_selections),
-          callback = function()
-            if #temp_selections == 0 then
-              UIManager:show(InfoMessage:new {
-                text = _ "Please select at least one database",
-                timeout = 3,
-              })
-              return
-            end
-
-            -- Close the dialog
-            if current_dialog then UIManager:close(current_dialog) end
-
-            -- Save selections
-            self.selected_databases = temp_selections
-            self.settings:saveSetting("selected_databases", self.selected_databases)
-            self.settings:flush()
-
-            UIManager:show(InfoMessage:new {
-              text = T(_ "Saved %1 database(s)", #self.selected_databases),
-              timeout = 2,
-            })
-          end,
-        },
+      return
+    end
+    if #pages == 0 then
+      UIManager:show(InfoMessage:new {
+        text = _ "No pages found. In Notion, share a page with the integration first.",
+        timeout = 5,
       })
-
-      current_dialog = ButtonDialog:new {
-        title = _ "Select Databases",
-        buttons = buttons,
-      }
-      UIManager:show(current_dialog)
+      return
     end
 
-    showSelector()
+    local items = {}
+    for i, page in ipairs(pages) do
+      items[i] = { id = page.id, name = self.api:getPageTitle(page) }
+    end
+
+    self:showToggleList {
+      -- A cut-short search can list a subpage whose parent was never fetched,
+      -- so the user is told the list may be wrong, not only short.
+      title = truncated and _ "Select Pages (list incomplete)" or _ "Select Pages",
+      items = items,
+      selected = self.selected_pages,
+      on_save = function(selection)
+        self.selected_pages = selection
+        self.settings:saveSetting("selected_pages", selection)
+        self.settings:flush()
+        UIManager:show(InfoMessage:new {
+          text = T(_ "Saved %1 page(s)", #selection),
+          timeout = 2,
+        })
+      end,
+    }
   end)
 end
 
@@ -618,7 +668,7 @@ function NotionSync:syncNow(opts)
 
   if #self.selected_databases == 0 and #(self.selected_pages or {}) == 0 then
     UIManager:show(InfoMessage:new {
-      text = _ "Please select at least one database in Settings",
+      text = _ "Please select at least one database or page in Settings",
       timeout = 3,
     })
     return
@@ -744,9 +794,7 @@ end
 --
 -- Ids are compared without dashes: the API returns them dashed, but a hand-
 -- edited selection or a pasted link may not be.
-local function id_key(id)
-  return (tostring(id):gsub("-", ""):lower())
-end
+local id_key = NotionAPI.idKey
 
 function NotionSync:claim(run, id, title)
   local key = id_key(id)

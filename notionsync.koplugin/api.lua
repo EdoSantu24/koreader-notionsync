@@ -187,11 +187,12 @@ NotionAPI.PAGE_SIZE = 100
 -- until the device ran out of battery.
 NotionAPI.MAX_PAGINATION_REQUESTS = 50
 
-function NotionAPI:searchDatabases(start_cursor)
+-- POST /v1/search for one object type, "database" or "page".
+function NotionAPI:search(object, start_cursor)
     local body = {
         filter = {
             property = "object",
-            value = "database",
+            value = object,
         },
         page_size = self.PAGE_SIZE,
     }
@@ -203,6 +204,10 @@ function NotionAPI:searchDatabases(start_cursor)
     -- database picker entirely. The picker sorts by name client-side instead,
     -- which costs nothing and cannot fail.
     return self:apiCall("POST", "/v1/search", body)
+end
+
+function NotionAPI:searchDatabases(start_cursor)
+    return self:search("database", start_cursor)
 end
 
 function NotionAPI:queryDatabase(database_id, start_cursor, opts)
@@ -276,6 +281,62 @@ function NotionAPI:getAllDatabases(max_items)
     return NotionAPI.collectAll(function(cursor)
         return self:searchDatabases(cursor)
     end, max_items)
+end
+
+-- Ids compared without dashes and case: the API returns them dashed, but a
+-- hand-edited selection or a pasted link may not be.
+function NotionAPI.idKey(id)
+    return (tostring(id or ""):gsub("-", ""):lower())
+end
+local id_key = NotionAPI.idKey
+
+-- The pages a page tree can start from, out of everything /v1/search returns.
+--
+-- Search returns EVERY accessible page: database rows, and every descendant of
+-- a shared page (docs/notion-api-facts.md, Search). A root is a page whose
+-- parent is the workspace, or a page that is not itself among the results (a
+-- subpage shared on its own, whose parent is not shared).
+--
+-- Never a root:
+--   database_id / data_source_id parents -- database rows, which belong to their
+--     database (D5);
+--   block_id parents -- a page inside a column or toggle. Sharing is inherited,
+--     so its containing page is almost always accessible too, and listing it
+--     would offer a page that is also part of another tree.
+--     shortcut: drops a page shared on its own inside an unshared page's
+--     block; resolve the block's page if that turns out to happen (none in the
+--     measured workspace).
+-- Trashed pages are dropped as well.
+function NotionAPI.rootPages(pages)
+    local present = {}
+    for _, page in ipairs(pages or {}) do
+        if type(page) == "table" and page.id ~= nil then present[id_key(page.id)] = true end
+    end
+
+    local roots = {}
+    for _, page in ipairs(pages or {}) do
+        local parent = type(page) == "table" and page.parent
+        local live = type(page) == "table" and page.id ~= nil
+            and page.archived ~= true and page.in_trash ~= true
+        if live and type(parent) == "table" then
+            if parent.type == "workspace"
+                or (parent.type == "page_id" and not present[id_key(parent.page_id)]) then
+                roots[#roots + 1] = page
+            end
+        end
+    end
+    return roots
+end
+
+-- Returns ok, roots, truncated (or false, error_message). When truncated, the
+-- search stopped early and a listed "root" may be a page whose parent simply
+-- was not fetched.
+function NotionAPI:getRootPages(max_items)
+    local ok, pages, truncated = NotionAPI.collectAll(function(cursor)
+        return self:search("page", cursor)
+    end, max_items)
+    if not ok then return false, pages end
+    return true, NotionAPI.rootPages(pages), truncated
 end
 
 -- max_items of nil or 0 means "no limit beyond the request backstop".
