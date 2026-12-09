@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Sync page trees.** *Select Pages* lists the pages shared with the
+  integration (top-level ones only, not every subpage and database row) and
+  syncs a ticked page with everything under it. The tree is laid out as
+  folders in Notion's reading order: `<Page>/00_<Page>.epub` holds the page
+  itself, each subpage is `01_...`, `02_...`, a subpage with its own subpages
+  becomes a folder, and a database inside the tree becomes a folder of its rows,
+  named as before. Inside a page, each subpage appears as a line naming where
+  it is on the device, such as `-> 02_Foundation/`.
+- The sync summary reports what a page tree left out: limits hit, subpages
+  that could not be listed, and pages reached twice (synced once, in the first
+  place they were found). A page tree whose folder would share a name with a
+  selected database's is not synced, and the summary says so.
+
+### Changed
+
+- The database selection can now be saved with nothing ticked, for a setup
+  that syncs only pages.
+- The progress message counts sources (selected databases and pages) as
+  "Source 2/3" instead of "Database 2/3".
+- The total retry backoff ceiling rose from 20s to 60s **during a sync**, where
+  the wait can now be cancelled: the old value was low because the sleep could
+  not be interrupted, so it doubled as a limit on how long the device could be
+  frozen with no escape. A rate-limited sync is now more likely to finish a page
+  than give up on it. Requests made outside a sync — loading the pickers —
+  keep the 20s ceiling, because nothing there can interrupt the wait.
+
 ### Fixed
 
 - The Notion token is no longer displayed in clear text when you open **Set Notion
@@ -23,15 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while it is waiting to retry.
 - Cancelling during a retry wait now abandons the retry rather than only ending
   the wait, so a cancelled sync no longer spends another request.
-
-### Changed
-
-- The total retry backoff ceiling rose from 20s to 60s **during a sync**, where
-  the wait can now be cancelled: the old value was low because the sleep could
-  not be interrupted, so it doubled as a limit on how long the device could be
-  frozen with no escape. A rate-limited sync is now more likely to finish a page
-  than give up on it. Requests made outside a sync — loading the database picker —
-  keep the 20s ceiling, because nothing there can interrupt the wait.
 
 ### Known limitation
 

@@ -1,7 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-3 done. Phase 4 next.** D1-D8 accepted 2026-12-08 and
-recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-4 done. Phase 5 next; do not release before it.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -189,9 +188,22 @@ Evidence and method in `docs/notion-api-facts.md`.
     (Phase 0B), so the parent's references go stale until it is rebuilt.
     Phase 5 must rebuild a parent whose children's names changed.
 
-### Phase 4: Picker selects pages
+### Phase 4: Picker selects pages -- DONE 2026-12-09
 - "Select pages" menu entry, `selected_pages` setting, root filter from Phase 0C.
 - *Done when:* on device, the KB is listed, ticking it and syncing works.
+- Verified on the Kindle Colorsoft: Select Pages listed only top-level pages,
+  the KB shown ticked (from the Phase 3 hand edit), Save wrote it back; the
+  next sync walked 18 nodes in 15 requests and rebuilt nothing; `crash.log`
+  clean. ButtonDialog scrolling with a long list (PR #18 review Q1) is still
+  untested: only a few roots exist.
+- Notes for later phases:
+  - Both pickers share `showToggleList`; a page's `excluded` set survives a
+    re-save, which Phase 6 relies on.
+  - Pages with a `block_id` parent (inside a column or toggle) are never
+    offered as roots (`shortcut:` in `api.lua`). The walker likewise follows
+    only a page's top-level `child_page` blocks, so a subpage placed inside a
+    column is not synced either. Revive both if one turns up in a real tree.
+  - An empty database selection is now allowed (pages-only setups).
 
 ### Phase 5: Renames, moves, orphans
 - Same page id at a new path: rename the file and carry KOReader's metadata
