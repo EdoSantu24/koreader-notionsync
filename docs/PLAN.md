@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-2 done. Phase 3 code done (PR #17), on-device check pending.** D1-D8 accepted 2026-12-08 and
+Status: **Phases 0-3 done. Phase 4 next.** D1-D8 accepted 2026-12-08 and
 recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
@@ -164,7 +164,7 @@ Evidence and method in `docs/notion-api-facts.md`.
     renaming a long ancestor can also rename shortened descendants; Phase 5
     sees that as part of the same move.
 
-### Phase 3: Sync loop runs page trees -- CODE DONE 2026-12-09, DEVICE CHECK PENDING
+### Phase 3: Sync loop runs page trees -- DONE 2026-12-09
 - `runSyncLoop` iterates sources (databases, then trees). Page nodes reuse
   `syncOnePage`; database nodes reuse the database body. D8 dedupe.
 - `xhtml` renders `child_page` / `child_database` as a reference to the
@@ -172,10 +172,12 @@ Evidence and method in `docs/notion-api-facts.md`.
 - Progress text generalised (`Source 2/3`), still exactly three lines.
 - *Done when:* specs pass; on device, the KB syncs to the layout in section 2
   and `crash.log` is clean.
-- Status: specs and lint green, PR review (F1-F6, Q1) applied. Outstanding:
-  the device run. Until Phase 4 the KB is selected by hand-editing
-  `selected_pages` in `<settings dir>/notionsync.lua` over MTP. On device the
-  root folder is `Nordic_Solar_IT_OT_Knowledge_Base` (the title has "IT/OT").
+- Verified on the Kindle Colorsoft (KB selected by hand-editing
+  `selected_pages` over MTP): walk 18 nodes in 15 requests, no caps; 61 KB
+  books in the section 2 layout under `Nordic_Solar_IT_OT_Knowledge_Base/`
+  (the title has "IT/OT"); the root and Foundation books list their children
+  as `-> ...` references and rows keep placeholders; 61 records carry the
+  canonical root id, the 34 database records none; `crash.log` has no errors.
 - Notes for later phases:
   - A tree's root folder that matches a folder already used in the run
     (database or tree, case-insensitive) is skipped and reported. A tree
