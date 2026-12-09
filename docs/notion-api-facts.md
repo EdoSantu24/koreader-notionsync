@@ -16,6 +16,13 @@ later change in Notion's behaviour can be re-checked the same way. Notion-Versio
 | Move an existing page into parent (`POST /v1/pages/{id}/move`, 2025-09-03) | **unchanged** | new block, old timestamp | **unchanged** (source parent unchanged too) |
 | Trash a child | - | block disappears | **unchanged** |
 
+A **drag-reorder in Notion's editor** (2026-12-09, Foundation's subpages 1.1
+and 1.2 dragged to the end) behaves differently from the API move above: the
+dragged pages' own `last_edited_time` moved, and so did the parent's; the
+siblings that only shifted position kept theirs. So a reorder can rename *and*
+rebuild a dragged page, which is why `relocate.lua` moves books before
+`shouldSync` runs: the rebuild then lands on the moved file and its sidecar.
+
 Consequences:
 
 - **A child's timestamp comes free with its parent's children listing.** The
