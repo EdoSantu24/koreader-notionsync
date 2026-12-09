@@ -206,6 +206,10 @@ function PageTree.walk(api, storage, root_id, opts)
     meta.fatal = reason
     return nil, meta
   end
+  -- Notion's own form of the id, not the caller's: a hand-edited or pasted id
+  -- may be undashed or upper-case, and sync records are keyed by it, so the
+  -- root must be recorded the same way however it was selected.
+  if type(page.id) == "string" and page.id ~= "" then root_id = page.id end
   local root = {
     kind = "page",
     id = root_id,

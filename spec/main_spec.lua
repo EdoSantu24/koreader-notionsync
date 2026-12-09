@@ -524,7 +524,9 @@ local function world_api(world)
             if world.on_get_page then world.on_get_page() end
             local title = (world.pages or {})[id]
             if not title then return false, "object_not_found" end
-            return true, { id = id, last_edited_time = EDITED, properties = title_props(title) }
+            -- Notion answers with its own (dashed, lower-case) form of the id.
+            local canonical = (world.canonical or {})[id] or id
+            return true, { id = canonical, last_edited_time = EDITED, properties = title_props(title) }
         end,
         getBlockChildren = function(_, id)
             world.listings = (world.listings or 0) + 1
@@ -1022,5 +1024,20 @@ describe("syncOnePage_output", function()
         assert_eq(stats.failed, 1)
         assert_eq(stats.failed_titles[1], "Bad")
         assert_eq(stats.new, 1)
+    end)
+end)
+
+-- Review Q1: records of one tree carry Notion's form of the root id, however
+-- the root was typed into the selection.
+describe("sync_root_id", function()
+    it("records_the_canonical_root_id", function()
+        local world = kb_world()
+        world.pages["KB-ROOT"] = "KB"
+        world.canonical = { ["KB-ROOT"] = "kb" }
+        local _, by_id = sync(world, { pages = { { id = "KB-ROOT", name = "KB" } } })
+        assert_true(by_id.kb ~= nil, "the root page is synced under Notion's id")
+        assert_eq(by_id.kb.root, "kb")
+        assert_eq(by_id.p3.root, "kb")
+        assert_eq(by_id.r1.root, "kb")
     end)
 end)

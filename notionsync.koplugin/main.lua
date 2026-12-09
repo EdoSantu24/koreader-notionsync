@@ -530,7 +530,7 @@ function NotionSync:showDatabaseSelector()
   end)
 end
 
--- opts.max_pages / opts.max_databases cap the run, which is what the debug
+-- opts.max_pages / opts.max_sources cap the run, which is what the debug
 -- single-page sync uses to make on-device iteration take seconds instead of
 -- minutes.
 --------------------------------------------------------------------------------
@@ -655,11 +655,11 @@ function NotionSync:runSync(opts)
     failed_titles = {},
     unsupported = {},
     cancelled = false,
-    -- Page trees. Each is a list of names for the summary.
-    tree_limited = {},  -- "<tree> (<caps hit>)"
-    duplicates = {},    -- D8: reached twice, synced once
-    clashes = {},       -- trees not synced: root folder already in use
-    excluded = 0,       -- D4: subpages left out on purpose
+    -- Page trees, for the summary.
+    tree_limited = {},  -- { "<tree> (<caps hit>)", ... }
+    duplicates = {},    -- D8: { title, ... } reached twice, synced once
+    clashes = {},       -- { { name, dir, holder }, ... } trees not synced: root folder in use
+    excluded = 0,       -- D4: count of subpages left out on purpose
   }
 
   local image_manager = ImageManager:new()
@@ -719,7 +719,7 @@ function NotionSync:collectSources(opts)
   for _, db in ipairs(self.selected_databases or {}) do
     sources[#sources + 1] = { kind = "database", id = db.id, name = db.name }
   end
-  for _, page in ipairs(self.selected_pages or {}) do
+  for index, page in ipairs(self.selected_pages or {}) do
     if type(page) == "table" and type(page.id) == "string" and page.id ~= "" then
       sources[#sources + 1] = {
         kind = "tree",
@@ -728,7 +728,8 @@ function NotionSync:collectSources(opts)
         excluded = type(page.excluded) == "table" and page.excluded or nil,
       }
     else
-      logger.warn("NotionSync: ignoring a selected page with no id")
+      logger.warn("NotionSync: ignoring selected_pages entry", index, "with no id:",
+        type(page) == "table" and tostring(page.name) or type(page))
     end
   end
   if opts.max_sources then
@@ -1012,6 +1013,9 @@ function NotionSync:syncTree(run, source)
   end
   local references = NotionPageTree.references(kept)
   local author = nodes[1].title
+  -- Notion's form of the root id (see PageTree.walk), not the setting's, so the
+  -- records of one tree carry one root however it was selected.
+  local root_id = nodes[1].id
 
   local node_count = #kept
   if opts.max_pages and opts.max_pages < node_count then
@@ -1027,7 +1031,7 @@ function NotionSync:syncTree(run, source)
     end
 
     if node.kind == "database" then
-      self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, source.id)
+      self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, root_id)
     else
       self:guardedSyncOnePage(run, {
         -- The walk keeps only what change detection needs, not the page JSON.
@@ -1035,7 +1039,7 @@ function NotionSync:syncTree(run, source)
         title = node.title,
         filename = node.filename,
         dir = node.dir,
-        root = source.id,
+        root = root_id,
         author = author,
         references = references[node.id],
         page_index = node_index,

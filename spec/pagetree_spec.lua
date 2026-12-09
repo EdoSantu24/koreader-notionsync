@@ -619,3 +619,20 @@ describe("pagetree_references", function()
         assert_eq(refs.root.start, "01_Start_here.epub")
     end)
 end)
+
+describe("pagetree_root_id", function()
+    -- Sync records are keyed by id, so the root must carry Notion's form of it,
+    -- not whatever the selection said.
+    it("takes_the_root_id_from_notion", function()
+        local api = kb_api()
+        local get = api.getPage
+        api.getPage = function(self, page_id)
+            local ok, page = get(self, "root")
+            if ok and page_id == "ROOT-TYPED" then page.id = "root" end
+            return ok, page
+        end
+        local nodes = PageTree.walk(api, S, "ROOT-TYPED")
+        assert_eq(nodes[1].id, "root")
+        assert_eq(nodes[2].parent, "root")
+    end)
+end)
