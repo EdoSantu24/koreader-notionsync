@@ -86,11 +86,21 @@ function NotionSync:init()
 end
 
 -- Menu label for a selection: the names while they fit, else a count.
+--
+-- Every name falls back to the id: a hand-edited entry may have no name, and a
+-- nil in `names` would make table.concat throw inside the menu.
 local function selection_label(list, none, some, many)
+  list = list or {}
   if #list == 0 then return none end
   if #list <= 3 then
     local names = {}
-    for i, item in ipairs(list) do names[i] = item.name end
+    for i, item in ipairs(list) do
+      local name = type(item) == "table" and item.name
+      if type(name) ~= "string" or name == "" then
+        name = type(item) == "table" and tostring(item.id) or "?"
+      end
+      names[i] = name
+    end
     return T(some, table.concat(names, ", "))
   end
   return T(many, #list)
@@ -425,14 +435,29 @@ end
 --
 -- An empty selection can be saved: with page trees, "no databases" is a real
 -- choice, and syncNow refuses to start only when nothing at all is selected.
+--
+-- A selected entry the API no longer lists (unshared, trashed, moved under
+-- another page, or missed by a cut-short search) is still shown, marked "not
+-- found", so it can be unticked. It is never dropped silently: a search that
+-- stopped early may simply not have reached it.
 function NotionSync:showToggleList(spec)
   table.sort(spec.items, function(a, b) return a.name < b.name end)
 
-  local chosen = {}
+  local chosen, rows, listed = {}, {}, {}
+  for i, item in ipairs(spec.items) do
+    rows[i] = item
+    listed[NotionAPI.idKey(item.id)] = true
+  end
   for i, entry in ipairs(spec.selected or {}) do
     local copy = {}
     for k, v in pairs(entry) do copy[k] = v end
     chosen[i] = copy
+    if not listed[NotionAPI.idKey(entry.id)] then
+      local name = type(entry.name) == "string" and entry.name ~= "" and entry.name
+        or tostring(entry.id)
+      -- `entry` keeps the original, so re-ticking restores it whole.
+      rows[#rows + 1] = { id = entry.id, entry = copy, label = T(_ "%1 (not found)", name) }
+    end
   end
 
   -- Compared normalised: a hand-edited selection may hold an undashed id.
@@ -449,16 +474,16 @@ function NotionSync:showToggleList(spec)
 
     -- ButtonDialog takes a 2D array: each button is a row of its own.
     local buttons = {}
-    for _, item in ipairs(spec.items) do
+    for _, item in ipairs(rows) do
       buttons[#buttons + 1] = {
         {
-          text = (position(item.id) and "✓ " or "   ") .. item.name,
+          text = (position(item.id) and "✓ " or "   ") .. (item.label or item.name),
           callback = function()
             local index = position(item.id)
             if index then
               table.remove(chosen, index)
             else
-              chosen[#chosen + 1] = { id = item.id, name = item.name }
+              chosen[#chosen + 1] = item.entry or { id = item.id, name = item.name }
             end
             show()
           end,
@@ -501,7 +526,9 @@ function NotionSync:showDatabaseSelector()
       })
       return
     end
-    if #databases == 0 then
+    -- With nothing listed but something selected, the list still opens: it is
+    -- the only way to untick a database that is no longer shared.
+    if #databases == 0 and #self.selected_databases == 0 then
       UIManager:show(InfoMessage:new {
         text = _ "No databases found",
         timeout = 3,
@@ -548,7 +575,7 @@ function NotionSync:showPageSelector()
       })
       return
     end
-    if #pages == 0 then
+    if #pages == 0 and #self.selected_pages == 0 then
       UIManager:show(InfoMessage:new {
         text = _ "No pages found. In Notion, share a page with the integration first.",
         timeout = 5,

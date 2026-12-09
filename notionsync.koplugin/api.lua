@@ -86,6 +86,13 @@ end
 -- Note on retrying POSTs: /v1/search and /v1/databases/{id}/query are POST by
 -- API design but are read-only queries, so replaying one has no side effect.
 function NotionAPI:apiCall(method, endpoint, body)
+    -- A fresh install has no token, and both pickers sit above "Set Notion
+    -- Token" in the menu. Without this, the header concatenation in
+    -- requestOnce throws instead of the picker reporting why it failed.
+    if type(self.token) ~= "string" or self.token == "" then
+        return false, "Notion token is not set"
+    end
+
     local code, sink
 
     for attempt = 1, self.MAX_ATTEMPTS do

@@ -718,3 +718,19 @@ describe("getRootPages", function()
         assert_eq(err, "unauthorized")
     end)
 end)
+
+-- PR #18 review F3: a fresh install has no token, and the pickers sit above
+-- "Set Notion Token". A request must fail cleanly instead of throwing.
+describe("missing_token", function()
+    for _, token in ipairs({ false, "" }) do
+        it("fails_cleanly_with_token_" .. tostring(token), function()
+            local api = API:new(token or nil)
+            local requested = false
+            api.requestOnce = function() requested = true return 200, {} end
+            local ok, err = api:getRootPages()
+            assert_false(ok)
+            assert_contains(err, "token is not set")
+            assert_false(requested, "no request may be sent without a token")
+        end)
+    end
+end)

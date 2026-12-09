@@ -1204,3 +1204,85 @@ describe("menu_labels", function()
             "Databases (4 selected)")
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- review fixes (PR #18)
+--------------------------------------------------------------------------------
+
+describe("picker_review_fixes", function()
+    local function picker(fetch, selected)
+        h.shown = {}
+        local saved = {}
+        local s = setmetatable({
+            api = {
+                getRootPages = fetch,
+                getPageTitle = NotionAPI.getPageTitle,
+            },
+            settings = {
+                saveSetting = function(_, key, value) saved[key] = value end,
+                flush = function() end,
+            },
+            selected_pages = selected,
+            selected_databases = {},
+        }, { __index = Sync })
+        s:showPageSelector()
+        return saved
+    end
+    local function rows() return h.shown[#h.shown].buttons end
+
+    -- F1: a hand-edited entry may have no name; the menu label must not throw.
+    it("labels_a_selection_with_a_nameless_entry", function()
+        local s = setmetatable({ selected_databases = {},
+            selected_pages = { { id = "kb" }, { id = "x", name = "Other" } } }, { __index = Sync })
+        local items = {}
+        s:addToMainMenu(items)
+        local text
+        for _, item in ipairs(items.notionsync.sub_item_table) do
+            if item.text_func then
+                local t = item.text_func()
+                if t:find("^Pages %(") then text = t end
+            end
+        end
+        assert_eq(text, "Pages (kb, Other)")
+    end)
+
+    -- F2: a selected page the search no longer returns can still be unticked.
+    it("shows_an_unlisted_selected_page_so_it_can_be_unticked", function()
+        local saved = picker(function()
+            return true, { { id = "kb", parent = { type = "workspace" },
+                properties = title_props("KB") } }, false
+        end, { { id = "gone", name = "Gone" }, { id = "kb", name = "KB" } })
+        local found
+        for _, row in ipairs(rows()) do
+            if row[1].text:find("Gone (not found)", 1, true) then found = row[1] end
+        end
+        assert_true(found ~= nil, "the unlisted page must be shown")
+        assert_contains(found.text, "✓")
+        found.callback()
+        h.shown[#h.shown].buttons[#h.shown[#h.shown].buttons][1].callback()
+        assert_eq(#saved.selected_pages, 1)
+        assert_eq(saved.selected_pages[1].id, "kb")
+    end)
+
+    -- Re-ticking an unlisted page restores it whole, exclusions included.
+    it("restores_an_unlisted_page_whole_when_reticked", function()
+        local saved = picker(function() return true, {}, true end,
+            { { id = "gone", name = "Gone", excluded = { p = true } } })
+        local function row() return rows()[1][1] end
+        row().callback() -- untick
+        row().callback() -- tick again
+        rows()[#rows()][1].callback()
+        assert_eq(saved.selected_pages[1].name, "Gone")
+        assert_true(saved.selected_pages[1].excluded.p)
+    end)
+
+    -- F2: with nothing listed but something selected, the list still opens.
+    it("opens_the_list_to_clear_a_selection_when_nothing_is_listed", function()
+        local saved = picker(function() return true, {}, false end,
+            { { id = "gone", name = "Gone" } })
+        assert_contains(rows()[1][1].text, "Gone (not found)")
+        rows()[1][1].callback()
+        rows()[#rows()][1].callback()
+        assert_eq(#saved.selected_pages, 0)
+    end)
+end)
