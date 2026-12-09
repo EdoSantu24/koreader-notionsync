@@ -366,4 +366,36 @@ function PageTree.walk(api, storage, root_id, opts)
   return nodes, meta
 end
 
+-- references(nodes) -> { [parent_id] = { [child_id] = name } }
+--
+-- How each page's EPUB should refer to its children: by the name the file
+-- browser shows inside the parent's folder. A child that is a file is its
+-- filename ("01_Start_here.epub"); a folder (a page with subpages, or a
+-- database) is its folder name with a trailing slash ("02_Foundation/").
+--
+-- Built from the nodes the caller is actually going to sync, so a child left
+-- out of them (D8: claimed by an earlier source) gets no reference and renders
+-- as a placeholder instead of pointing at nothing.
+function PageTree.references(nodes)
+  local by_id = {}
+  for _, node in ipairs(nodes) do by_id[node.id] = node end
+
+  local refs = {}
+  for _, node in ipairs(nodes) do
+    local parent = node.parent ~= nil and by_id[node.parent]
+    if parent then
+      -- A parent is always a folder, and a file child sits directly in it.
+      local name
+      if node.kind == "page" and node.dir == parent.dir then
+        name = node.filename
+      else
+        name = node.dir:match("[^/]+$") .. "/"
+      end
+      refs[parent.id] = refs[parent.id] or {}
+      refs[parent.id][node.id] = name
+    end
+  end
+  return refs
+end
+
 return PageTree

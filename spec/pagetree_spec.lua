@@ -589,3 +589,33 @@ describe("pagetree_failures", function()
         assert_true(seen > 0)
     end)
 end)
+
+-- What each page's EPUB calls its children (PLAN.md section 2: "-> 02_Foundation/").
+describe("pagetree_references", function()
+    it("names_each_child_as_the_file_browser_shows_it", function()
+        local refs = PageTree.references((PageTree.walk(kb_api(), S, "root")))
+        assert_eq(refs.root.start, "01_Start_here.epub")
+        assert_eq(refs.root.found, "02_Foundation/")
+        assert_eq(refs.root.concepts, "03_Concepts/")
+        assert_eq(refs.root.map, "04_Systems_map_and_reading_path.epub")
+        assert_eq(refs.found.f1, "01_1.1_The_fleet_and_its_people.epub")
+    end)
+
+    it("gives_leaves_and_databases_no_references", function()
+        local refs = PageTree.references((PageTree.walk(kb_api(), S, "root")))
+        assert_eq(refs.start, nil)
+        assert_eq(refs.concepts, nil)
+    end)
+
+    -- The caller passes only the nodes it will sync; a child left out of them
+    -- must not be referenced, or the parent would point at a missing file.
+    it("references_only_the_nodes_it_is_given", function()
+        local kept = {}
+        for _, node in ipairs((PageTree.walk(kb_api(), S, "root"))) do
+            if node.id ~= "found" then kept[#kept + 1] = node end
+        end
+        local refs = PageTree.references(kept)
+        assert_eq(refs.root.found, nil)
+        assert_eq(refs.root.start, "01_Start_here.epub")
+    end)
+end)

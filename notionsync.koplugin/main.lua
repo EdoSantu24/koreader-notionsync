@@ -23,9 +23,7 @@ local NotionStorage = dofile(plugin_dir .. "storage.lua")
 local NotionEpub = dofile(plugin_dir .. "epub.lua")
 local NotionXhtml = dofile(plugin_dir .. "xhtml.lua")
 local NotionBlockTree = dofile(plugin_dir .. "blocktree.lua")
--- Loaded at startup so a broken pagetree.lua fails the plugin-load smoke test
--- now, but not called until the sync loop runs page trees (PLAN.md Phase 3).
-local NotionPageTree = dofile(plugin_dir .. "pagetree.lua") -- luacheck: ignore 211 (unused until Phase 3)
+local NotionPageTree = dofile(plugin_dir .. "pagetree.lua")
 local ImageManager = dofile(plugin_dir .. "imagemanager.lua")
 
 local NotionSync = WidgetContainer:extend {
@@ -56,6 +54,10 @@ function NotionSync:init()
   self.notion_token = self.settings:readSetting "notion_token"
 
   self.selected_databases = self.settings:readSetting "selected_databases" or {}
+  -- Page trees, synced after the databases (PLAN.md section 4):
+  -- { { id, name, excluded = { [id] = true } }, ... }. Only read here; the
+  -- picker that writes it is PLAN.md Phase 4.
+  self.selected_pages = self.settings:readSetting "selected_pages" or {}
   -- A default only: an explicitly chosen save directory is never overridden, so
   -- upgrading cannot move anyone's library out from under them.
   self.save_dir = self.settings:readSetting "save_dir" or NotionSync.defaultSaveDir()
@@ -108,7 +110,7 @@ function NotionSync:addToMainMenu(menu_items)
         -- rather than guessed at.
         text = _ "Sync one page (debug)",
         callback = function()
-          self:syncNow { max_databases = 1, max_pages = 1, dump_xhtml = true }
+          self:syncNow { max_sources = 1, max_pages = 1, dump_xhtml = true }
         end,
       },
       {
@@ -557,9 +559,10 @@ local function fixed_width(text, width)
   return text .. string.rep(" ", width - #chars)
 end
 
-function NotionSync:progressText(db, dbs, page, pages, title, detail)
+-- A source is a selected database or a selected page tree.
+function NotionSync:progressText(source, sources, page, pages, title, detail)
   return table.concat({
-    T(_ "Database %1/%2", db, dbs),
+    T(_ "Source %1/%2", source, sources),
     T(_ "Page %1/%2  %3", page, pages, fixed_width(title, PROGRESS_TITLE_WIDTH)),
     fixed_width(detail, PROGRESS_DETAIL_WIDTH),
   }, "\n")
@@ -613,7 +616,7 @@ function NotionSync:syncNow(opts)
     return
   end
 
-  if #self.selected_databases == 0 then
+  if #self.selected_databases == 0 and #(self.selected_pages or {}) == 0 then
     UIManager:show(InfoMessage:new {
       text = _ "Please select at least one database in Settings",
       timeout = 3,
@@ -652,6 +655,11 @@ function NotionSync:runSync(opts)
     failed_titles = {},
     unsupported = {},
     cancelled = false,
+    -- Page trees. Each is a list of names for the summary.
+    tree_limited = {},  -- "<tree> (<caps hit>)"
+    duplicates = {},    -- D8: reached twice, synced once
+    clashes = {},       -- trees not synced: root folder already in use
+    excluded = 0,       -- D4: subpages left out on purpose
   }
 
   local image_manager = ImageManager:new()
@@ -687,6 +695,65 @@ function NotionSync:runSync(opts)
   self:showSyncReport(stats, image_manager)
 end
 
+-- Whether the user has dismissed the sync, for code that waits or loops between
+-- requests: api.lua between the slices of a retry backoff, pagetree.lua between
+-- the walk's listings.
+--
+-- Goes through tick rather than reading sync_alive directly because Trapper:info
+-- is BOTH the repaint and the dismiss check -- reading the flag alone would keep
+-- the sync interruptible in principle while never noticing the interruption.
+-- Before the first tick there is no text to repaint, so fall back to the flag.
+function NotionSync:abortRequested()
+  if not self.last_tick_text then return not self.sync_alive end
+  return not self:tick(self.last_tick_text, false)
+end
+
+-- Selected databases first, then selected page trees: databases keep exactly
+-- what they had (D7), and running them first means a database that is also
+-- inside a tree stays where it always was (D8, first claim wins).
+--
+-- selected_pages may have been edited by hand until the Phase 4 picker exists,
+-- so an entry without an id is skipped rather than allowed to throw.
+function NotionSync:collectSources(opts)
+  local sources = {}
+  for _, db in ipairs(self.selected_databases or {}) do
+    sources[#sources + 1] = { kind = "database", id = db.id, name = db.name }
+  end
+  for _, page in ipairs(self.selected_pages or {}) do
+    if type(page) == "table" and type(page.id) == "string" and page.id ~= "" then
+      sources[#sources + 1] = {
+        kind = "tree",
+        id = page.id,
+        name = type(page.name) == "string" and page.name ~= "" and page.name or page.id,
+        excluded = type(page.excluded) == "table" and page.excluded or nil,
+      }
+    else
+      logger.warn("NotionSync: ignoring a selected page with no id")
+    end
+  end
+  if opts.max_sources then
+    for i = #sources, opts.max_sources + 1, -1 do sources[i] = nil end
+  end
+  return sources
+end
+
+-- D8: the first source to reach a page or database in a run syncs it; any later
+-- one is skipped and reported. State is keyed by page id with a single path, so
+-- syncing both would flip the record between two paths every run.
+--
+-- Ids are compared without dashes: the API returns them dashed, but a hand-
+-- edited selection or a pasted link may not be.
+function NotionSync:claim(run, id, title)
+  local key = tostring(id):gsub("-", ""):lower()
+  if run.claimed[key] then
+    logger.info("NotionSync: already synced this run, skipping:", tostring(title))
+    run.stats.duplicates[#run.stats.duplicates + 1] = title
+    return false
+  end
+  run.claimed[key] = true
+  return true
+end
+
 function NotionSync:runSyncLoop(opts, stats, image_manager)
   self.api:resetRetryBudget()
 
@@ -695,113 +762,48 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
   self.last_tick_text = nil
 
   -- A blocking backoff froze the progress widget and swallowed the dismiss tap,
-  -- so api.lua slices its sleep and asks this between slices. Routed through
-  -- tick rather than reading sync_alive directly because Trapper:info is BOTH
-  -- the repaint and the dismiss check -- reading the flag alone would keep the
-  -- sync interruptible in principle while never noticing the interruption.
-  -- Before the first tick there is no text to repaint, so fall back to the flag.
-  self.api.should_abort = function()
-    if not self.last_tick_text then return not self.sync_alive end
-    return not self:tick(self.last_tick_text, false)
-  end
+  -- so api.lua slices its sleep and asks this between slices. Cleared in
+  -- runSync's teardown.
+  self.api.should_abort = function() return self:abortRequested() end
 
-  local db_count = #self.selected_databases
-  if opts.max_databases and opts.max_databases < db_count then
-    db_count = opts.max_databases
-  end
+  local sources = self:collectSources(opts)
+  local run = {
+    opts = opts,
+    stats = stats,
+    image_manager = image_manager,
+    count = #sources,
+    index = 0,
+    claimed = {},   -- D8: normalised id -> true
+    -- Top-level folders taken so far, lowercased: the user partition is FAT32,
+    -- which does not tell "Notes" from "notes".
+    top_dirs = {},
+  }
 
-  self:tick(self:progressText(0, db_count, 0, 0, "", _ "Starting..."), true)
+  self:tick(self:progressText(0, run.count, 0, 0, "", _ "Starting..."), true)
 
-  for db_index = 1, db_count do
-    local database = self.selected_databases[db_index]
-    -- Output folder relative to save_dir. A directly selected database keeps
-    -- exactly the folder it always had (D7).
-    local dir = self.storage:sanitizeDatabaseName(database.name)
-
-    if not self:tick(self:progressText(db_index, db_count, 0, 0,
-      database.name, _ "Querying database..."), true) then
+  for index, source in ipairs(sources) do
+    run.index = index
+    local starting = source.kind == "database"
+      and _ "Querying database..." or _ "Discovering pages..."
+    if not self:tick(self:progressText(index, run.count, 0, 0,
+      source.name, starting), true) then
       stats.cancelled = true
       break
     end
 
-    -- Follows every cursor page. Previously only the first 20 pages of a
-    -- database existed as far as the plugin was concerned, with no indication
-    -- that anything had been left behind.
-    -- opts.max_pages (the debug single-page sync) must also bound the FETCH, not
-    -- just trim afterwards: paging through 200 pages to then use one defeats the
-    -- point of a debug path that is supposed to take seconds.
-    local fetch_limit = opts.max_pages or self.max_pages_per_database
-    local ok_query, pages, query_truncated =
-      self.api:getAllPages(database.id, fetch_limit)
-
-    if not ok_query then
-      -- A whole database dropping out is counted, not merely logged.
-      logger.warn("NotionSync: query failed for", database.name, tostring(pages))
-      stats.failed = stats.failed + 1
-      stats.failed_titles[#stats.failed_titles + 1] = database.name
+    if source.kind == "database" then
+      -- A directly selected database keeps exactly the folder it always had (D7).
+      local dir = self.storage:sanitizeDatabaseName(source.name)
+      run.top_dirs[dir:lower()] = run.top_dirs[dir:lower()] or source.name
+      if self:claim(run, source.id, source.name) then
+        self:syncDatabase(run, { id = source.id, name = source.name }, dir, nil)
+      end
     else
-      if query_truncated then
-        stats.page_limited = stats.page_limited + 1
-      end
-
-      local page_count = #pages
-      if opts.max_pages and opts.max_pages < page_count then
-        page_count = opts.max_pages
-      end
-
-      -- Filenames are resolved for the whole database up front so that two pages
-      -- whose titles sanitise to the same stem both get an id suffix, rather than
-      -- whichever happened to be processed second silently overwriting the first.
-      local titles = {}
-      for i = 1, page_count do
-        titles[i] = self.api:getPageTitle(pages[i])
-      end
-      local entries = {}
-      for i = 1, page_count do
-        entries[i] = { id = pages[i].id, title = titles[i] }
-      end
-      local filenames = self.storage:resolveFilenames(entries, ".epub")
-
-      for page_index = 1, page_count do
-        local page = pages[page_index]
-        local title = titles[page_index]
-        -- Fallback covers a page with no id, which resolveFilenames cannot key.
-        local filename = filenames[page.id]
-          or self.storage:sanitizeFilename(title, ".epub")
-
-        if not self:tick(self:progressText(db_index, db_count,
-          page_index, page_count, title, ""), false) then
-          stats.cancelled = true
-          break
-        end
-
-        local ok_page, err = pcall(function()
-          self:syncOnePage {
-            page = page,
-            title = title,
-            filename = filename,
-            dir = dir,
-            database = database,
-            image_manager = image_manager,
-            stats = stats,
-            opts = opts,
-            db_index = db_index,
-            db_count = db_count,
-            page_index = page_index,
-            page_count = page_count,
-          }
-        end)
-
-        if not ok_page then
-          logger.err("NotionSync: error syncing", title, err)
-          stats.failed = stats.failed + 1
-          stats.failed_titles[#stats.failed_titles + 1] = title
-        end
-      end
+      self:syncTree(run, source)
     end
 
-    -- Flushed per database rather than per page or only at the end: a sync that
-    -- dies mid-run then loses at most one database's records instead of all of
+    -- Flushed per source as well as per database: a sync that dies mid-run
+    -- then loses at most one database's or one tree's records instead of all of
     -- them, without writing to flash on every single page.
     self.storage:flushState()
 
@@ -809,9 +811,220 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
   end
 end
 
+-- The body every database goes through, whether selected directly or found in a
+-- page tree. `dir` is its folder relative to save_dir. Rows are named exactly as
+-- they always were (D7), and their own subpages are not followed (D5).
+-- `root` is the owning tree's id, nil for a directly selected database.
+function NotionSync:syncDatabase(run, database, dir, root)
+  local opts, stats = run.opts, run.stats
+
+  if not self:tick(self:progressText(run.index, run.count, 0, 0,
+    database.name, _ "Querying database..."), false) then
+    stats.cancelled = true
+    return
+  end
+
+  -- Follows every cursor page. Previously only the first 20 pages of a
+  -- database existed as far as the plugin was concerned, with no indication
+  -- that anything had been left behind.
+  -- opts.max_pages (the debug single-page sync) must also bound the FETCH, not
+  -- just trim afterwards: paging through 200 pages to then use one defeats the
+  -- point of a debug path that is supposed to take seconds.
+  local fetch_limit = opts.max_pages or self.max_pages_per_database
+  local ok_query, pages, query_truncated =
+    self.api:getAllPages(database.id, fetch_limit)
+
+  if not ok_query then
+    -- A whole database dropping out is counted, not merely logged.
+    logger.warn("NotionSync: query failed for", database.name, tostring(pages))
+    stats.failed = stats.failed + 1
+    stats.failed_titles[#stats.failed_titles + 1] = database.name
+    return
+  end
+  if query_truncated then
+    stats.page_limited = stats.page_limited + 1
+  end
+
+  local page_count = #pages
+  if opts.max_pages and opts.max_pages < page_count then
+    page_count = opts.max_pages
+  end
+
+  -- Filenames are resolved for the whole database up front so that two pages
+  -- whose titles sanitise to the same stem both get an id suffix, rather than
+  -- whichever happened to be processed second silently overwriting the first.
+  local titles = {}
+  for i = 1, page_count do
+    titles[i] = self.api:getPageTitle(pages[i])
+  end
+  local entries = {}
+  for i = 1, page_count do
+    entries[i] = { id = pages[i].id, title = titles[i] }
+  end
+  local filenames = self.storage:resolveFilenames(entries, ".epub")
+
+  for page_index = 1, page_count do
+    local page = pages[page_index]
+    local title = titles[page_index]
+    -- Fallback covers a page with no id, which resolveFilenames cannot key.
+    local filename = filenames[page.id]
+      or self.storage:sanitizeFilename(title, ".epub")
+
+    if not self:tick(self:progressText(run.index, run.count,
+      page_index, page_count, title, ""), false) then
+      stats.cancelled = true
+      break
+    end
+
+    if page.id == nil or self:claim(run, page.id, title) then
+      self:guardedSyncOnePage(run, {
+        page = page,
+        title = title,
+        filename = filename,
+        dir = dir,
+        root = root,
+        author = database.name,
+        page_index = page_index,
+        page_count = page_count,
+      })
+    end
+  end
+
+  -- Flushed per database rather than per page or only at the end: a sync that
+  -- dies mid-run then loses at most one database's records instead of all of
+  -- them, without writing to flash on every single page.
+  self.storage:flushState()
+end
+
+-- The pcall sits INSIDE the page loop, so a page that throws costs one page.
+function NotionSync:guardedSyncOnePage(run, ctx)
+  ctx.image_manager = run.image_manager
+  ctx.stats = run.stats
+  ctx.opts = run.opts
+  ctx.source_index = run.index
+  ctx.source_count = run.count
+
+  local ok_page, err = pcall(function() self:syncOnePage(ctx) end)
+  if not ok_page then
+    logger.err("NotionSync: error syncing", ctx.title, err)
+    run.stats.failed = run.stats.failed + 1
+    run.stats.failed_titles[#run.stats.failed_titles + 1] = ctx.title
+  end
+end
+
+-- Everything a walk left out goes in the summary: never silent.
+local function note_walk(stats, source, meta)
+  local limits = {}
+  if meta.truncated then limits[#limits + 1] = _ "request limit" end
+  if meta.node_capped then limits[#limits + 1] = _ "page limit" end
+  if meta.depth_capped then limits[#limits + 1] = _ "depth limit" end
+  if meta.path_capped then limits[#limits + 1] = _ "path length limit" end
+  if #limits > 0 then
+    stats.tree_limited[#stats.tree_limited + 1] =
+      T(_ "%1 (%2)", source.name, table.concat(limits, ", "))
+  end
+
+  -- A failed listing costs that page and its subtree: content that exists in
+  -- Notion and is not on the device, so a failure rather than a note.
+  for i = 1, #meta.errors do
+    stats.failed = stats.failed + 1
+    stats.failed_titles[#stats.failed_titles + 1] = meta.errors[i].title
+  end
+
+  stats.excluded = stats.excluded + #meta.excluded
+end
+
+-- One selected page tree: walk it, then sync what the walk found (PLAN.md
+-- section 4). Walking first gives the progress text a real total.
+function NotionSync:syncTree(run, source)
+  local stats, opts = run.stats, run.opts
+
+  local nodes, meta = NotionPageTree.walk(self.api, self.storage, source.id, {
+    excluded = source.excluded,
+    should_abort = function() return self:abortRequested() end,
+    progress = function(requests)
+      self:tick(self:progressText(run.index, run.count, 0, 0, source.name,
+        T(_ "Discovering pages (%1)", requests)), false)
+    end,
+  })
+
+  if meta.aborted then
+    stats.cancelled = true
+    return
+  end
+  if not nodes then
+    logger.warn("NotionSync: page tree unavailable:", source.name, tostring(meta.fatal))
+    stats.failed = stats.failed + 1
+    stats.failed_titles[#stats.failed_titles + 1] = source.name
+    return
+  end
+
+  -- The root folder is unprefixed at the top of save_dir, beside the folders of
+  -- directly selected databases (and other trees' roots). Sharing one would mix
+  -- two sources' books in one folder, and the first sync of the second would
+  -- adopt or overwrite the first's files, so the later source is not synced.
+  local root_dir = nodes[1].dir
+  local holder = run.top_dirs[root_dir:lower()]
+  if holder then
+    logger.warn("NotionSync: folder", root_dir, "already used by", holder,
+      "-- not syncing", source.name)
+    stats.failed = stats.failed + 1
+    stats.clashes[#stats.clashes + 1] = { name = source.name, dir = root_dir, holder = holder }
+    return
+  end
+  run.top_dirs[root_dir:lower()] = source.name
+
+  note_walk(stats, source, meta)
+
+  -- Claimed up front, so references are built only to children this tree will
+  -- actually sync. A child claimed earlier (D8) renders as a placeholder.
+  local kept = {}
+  for _, node in ipairs(nodes) do
+    if self:claim(run, node.id, node.title) then kept[#kept + 1] = node end
+  end
+  local references = NotionPageTree.references(kept)
+  local author = nodes[1].title
+
+  local node_count = #kept
+  if opts.max_pages and opts.max_pages < node_count then
+    node_count = opts.max_pages
+  end
+
+  for node_index = 1, node_count do
+    local node = kept[node_index]
+    if not self:tick(self:progressText(run.index, run.count,
+      node_index, node_count, node.title, ""), false) then
+      stats.cancelled = true
+      break
+    end
+
+    if node.kind == "database" then
+      self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, source.id)
+    else
+      self:guardedSyncOnePage(run, {
+        -- The walk keeps only what change detection needs, not the page JSON.
+        page = { id = node.id, last_edited_time = node.last_edited },
+        title = node.title,
+        filename = node.filename,
+        dir = node.dir,
+        root = source.id,
+        author = author,
+        references = references[node.id],
+        page_index = node_index,
+        page_count = node_count,
+      })
+    end
+
+    if stats.cancelled then break end
+  end
+end
+
+-- ctx: page ({ id, last_edited_time, url }), title, filename, dir (relative to
+-- save_dir), root (owning tree id or nil), author, references (page trees
+-- only, see xhtml.newContext), plus progress counters and the run's stats.
 function NotionSync:syncOnePage(ctx)
   local page, title = ctx.page, ctx.title
-  local database, stats = ctx.database, ctx.stats
+  local stats = ctx.stats
 
   local last_edited = page.last_edited_time
   local should_sync, reason = self.storage:shouldSync(
@@ -823,7 +1036,7 @@ function NotionSync:syncOnePage(ctx)
       -- A record migrated from the old format has no known edit time. Stamp the
       -- current one now, or it would stay unknown forever and an edit would never
       -- be detected.
-      self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir)
+      self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root)
     end
     return
   end
@@ -831,7 +1044,7 @@ function NotionSync:syncOnePage(ctx)
   local is_update = reason == "edited"
 
   local function detail(text)
-    return self:progressText(ctx.db_index, ctx.db_count,
+    return self:progressText(ctx.source_index, ctx.source_count,
       ctx.page_index, ctx.page_count, title, text)
   end
 
@@ -868,7 +1081,7 @@ function NotionSync:syncOnePage(ctx)
 
   local build_ok, build_err, build_info = NotionEpub:build {
     title = title,
-    author = database.name,
+    author = ctx.author,
     date = page.last_edited_time,
     page_id = page.id,
     source = page.url,
@@ -884,6 +1097,7 @@ function NotionSync:syncOnePage(ctx)
         title = title,
         blocks = blocks,
         image_map = image_map,
+        references = ctx.references,
       }
       if ctx.opts.dump_xhtml then
         self:writeDebugFile("notionsync-debug.xhtml", doc)
@@ -902,7 +1116,7 @@ function NotionSync:syncOnePage(ctx)
 
   if build_ok then
     -- Recorded only after the archive was written AND verified.
-    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir)
+    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root)
     if is_update then
       stats.updated = stats.updated + 1
     else
@@ -915,6 +1129,17 @@ function NotionSync:syncOnePage(ctx)
     stats.failed = stats.failed + 1
     stats.failed_titles[#stats.failed_titles + 1] = title
   end
+end
+
+-- At most three names, then a count, so one bad run cannot push the rest of
+-- the report off the screen.
+local function abbreviated(names)
+  local shown = {}
+  for i = 1, math.min(3, #names) do
+    shown[i] = names[i]
+  end
+  local suffix = #names > 3 and T(_ ", +%1 more", #names - 3) or ""
+  return table.concat(shown, ", ") .. suffix
 end
 
 function NotionSync:showSyncReport(stats, image_manager)
@@ -939,14 +1164,14 @@ function NotionSync:showSyncReport(stats, image_manager)
     lines[#lines + 1] = T(_ "Stopped by an error: %1", stats.fatal)
   end
 
-  if stats.failed > 0 then
-    local names = {}
-    for i = 1, math.min(3, #stats.failed_titles) do
-      names[#names + 1] = stats.failed_titles[i]
-    end
-    local suffix = #stats.failed_titles > 3
-      and T(_ ", +%1 more", #stats.failed_titles - 3) or ""
-    lines[#lines + 1] = T(_ "Failed: %1%2", table.concat(names, ", "), suffix)
+  if stats.failed > 0 and #stats.failed_titles > 0 then
+    lines[#lines + 1] = T(_ "Failed: %1", abbreviated(stats.failed_titles))
+  end
+  -- Counted in stats.failed: a whole tree that did not sync.
+  for i = 1, #stats.clashes do
+    local clash = stats.clashes[i]
+    lines[#lines + 1] = T(_ "Not synced: %1 (folder %2 is already used by %3)",
+      clash.name, clash.dir, clash.holder)
   end
 
   local img = image_manager:getStats()
@@ -967,6 +1192,15 @@ function NotionSync:showSyncReport(stats, image_manager)
   end
   if stats.page_limited > 0 then
     lines[#lines + 1] = T(_ "%1 database(s) hit the page limit", stats.page_limited)
+  end
+  if #stats.tree_limited > 0 then
+    lines[#lines + 1] = T(_ "Page tree incomplete: %1", abbreviated(stats.tree_limited))
+  end
+  if #stats.duplicates > 0 then
+    lines[#lines + 1] = T(_ "Reached twice, synced once: %1", abbreviated(stats.duplicates))
+  end
+  if stats.excluded > 0 then
+    lines[#lines + 1] = T(_ "%1 subpage(s) excluded", stats.excluded)
   end
 
   local unsupported = {}

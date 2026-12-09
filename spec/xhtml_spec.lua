@@ -506,6 +506,51 @@ describe("containers", function()
         assert_contains(out, "sub-page: Other Page")
     end)
 
+    -- Page trees (PLAN.md Phase 3): inside a synced tree page the child is on
+    -- the device too, so it is named as the file browser shows it.
+    it("child_page_in_a_tree_names_its_folder", function()
+        local ctx = X.newContext(nil, { ["child_page-id"] = "02_Foundation/" })
+        local out = X.renderBlocks({ block("child_page", { title = "Foundation" }) }, ctx, 0)
+        assert_contains(out, "-&gt; 02_Foundation/")
+        assert_not_contains(out, "sub-page")
+        assert_eq(ctx.placeholders, 0, "a reference is not a placeholder")
+    end)
+
+    it("child_database_in_a_tree_names_its_folder", function()
+        local ctx = X.newContext(nil, { ["child_database-id"] = "03_Concepts/" })
+        local out = X.renderBlocks({ block("child_database", { title = "Concepts" }) }, ctx, 0)
+        assert_contains(out, "-&gt; 03_Concepts/")
+        assert_not_contains(out, "sub-database")
+    end)
+
+    -- A child the walk left out (excluded, capped, failed, claimed by another
+    -- source) has no reference and is not on the device: keep the placeholder.
+    it("child_page_without_a_reference_stays_a_placeholder", function()
+        local ctx = X.newContext(nil, { ["other-id"] = "01_Other.epub" })
+        local out = X.renderBlocks({ block("child_page", { title = "Left out" }) }, ctx, 0)
+        assert_contains(out, "sub-page: Left out")
+    end)
+
+    -- D5: database rows get no references, so their subpages stay placeholders.
+    it("render_page_without_references_keeps_placeholders", function()
+        local doc = X.renderPage {
+            title = "Row",
+            blocks = { block("child_page", { title = "Row child" }) },
+        }
+        assert_contains(doc, "sub-page: Row child")
+    end)
+
+    it("render_page_passes_references_through", function()
+        local doc = X.renderPage {
+            title = "Root",
+            blocks = { block("child_page", { title = "Start" }) },
+            references = { ["child_page-id"] = "01_Start & go.epub" },
+        }
+        assert_contains(doc, "-&gt; 01_Start &amp; go.epub")
+        local ok, err = h.check_xml(doc)
+        assert_true(ok, tostring(err))
+    end)
+
     it("bookmark_becomes_a_link", function()
         local out = render({ block("bookmark", { url = "https://e.com?a=1&b=2" }) })
         assert_contains(out, 'href="https://e.com?a=1&amp;b=2"')
