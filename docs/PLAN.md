@@ -1,7 +1,7 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-3 done. Phase 4 code done (PR #18), on-device check pending.**
-recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-3 done. Phase 4 code done (PR #18), on-device check
+pending.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
