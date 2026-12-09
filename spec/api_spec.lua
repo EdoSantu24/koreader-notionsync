@@ -657,6 +657,24 @@ describe("rootPages", function()
         assert_eq(ids(roots), "ab-cd")
     end)
 
+    -- D5: a row's subpage belongs to the row, which belongs to its database.
+    it("drops_subpages_of_database_rows", function()
+        local roots = API.rootPages {
+            page("row", { type = "database_id", database_id = "db" }),
+            page("row_child", { type = "page_id", page_id = "row" }),
+        }
+        assert_eq(#roots, 0)
+    end)
+
+    -- Search is unsorted, so a page edited mid-walk can be returned twice.
+    it("lists_a_page_returned_twice_once", function()
+        local roots = API.rootPages {
+            page("kb", { type = "workspace", workspace = true }),
+            page("KB", { type = "workspace", workspace = true }),
+        }
+        assert_eq(#roots, 1)
+    end)
+
     it("drops_pages_inside_blocks", function()
         local roots = API.rootPages {
             page("in-column", { type = "block_id", block_id = "col" }),

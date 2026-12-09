@@ -1052,7 +1052,7 @@ describe("page_picker", function()
             properties = title_props(title) }
     end
 
-    -- Returns the instance, what was saved, and the last dialog shown.
+    -- Returns the instance and what was saved; the dialog is h.shown's last.
     local function open(search_result, selected)
         h.shown = {}
         local saved = {}
@@ -1143,6 +1143,13 @@ describe("page_picker", function()
     it("explains_an_empty_result", function()
         open({ true, {}, false })
         assert_contains(dialog().text, "share a page with the integration")
+    end)
+
+    -- A cut-short search is not the same as nothing shared.
+    it("says_the_search_limit_was_hit_when_nothing_was_found", function()
+        open({ true, {}, true })
+        assert_contains(dialog().text, "search limit")
+        assert_not_contains(dialog().text, "share a page")
     end)
 end)
 

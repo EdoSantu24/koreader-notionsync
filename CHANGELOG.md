@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that syncs only pages.
 - The progress message counts sources (selected databases and pages) as
   "Source 2/3" instead of "Database 2/3".
+- The total retry backoff ceiling rose from 20s to 60s **during a sync**, where
+  the wait can now be cancelled: the old value was low because the sleep could
+  not be interrupted, so it doubled as a limit on how long the device could be
+  frozen with no escape. A rate-limited sync is now more likely to finish a page
+  than give up on it. Requests made outside a sync — loading the pickers —
+  keep the 20s ceiling, because nothing there can interrupt the wait.
 
 ### Fixed
 
@@ -45,15 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while it is waiting to retry.
 - Cancelling during a retry wait now abandons the retry rather than only ending
   the wait, so a cancelled sync no longer spends another request.
-
-### Changed
-
-- The total retry backoff ceiling rose from 20s to 60s **during a sync**, where
-  the wait can now be cancelled: the old value was low because the sleep could
-  not be interrupted, so it doubled as a limit on how long the device could be
-  frozen with no escape. A rate-limited sync is now more likely to finish a page
-  than give up on it. Requests made outside a sync — loading the database picker —
-  keep the 20s ceiling, because nothing there can interrupt the wait.
 
 ### Known limitation
 

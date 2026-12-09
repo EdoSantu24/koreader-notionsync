@@ -31,8 +31,8 @@ NotionAPI.MAX_ATTEMPTS = 3
 -- With an abort hook installed (a sync, via runSyncLoop) the backoff is sliced
 -- and cancellable, so the cap only bounds total slowness and can afford to be
 -- generous. Without one the wait is exactly as uninterruptible as it always was,
--- and the original conservative ceiling still applies: getAllDatabases is called
--- from the database picker with no hook and no Trapper widget to dismiss, so
+-- and the original conservative ceiling still applies: the pickers'
+-- searches run with no hook and no Trapper widget to dismiss, so
 -- using the larger cap there would have TRIPLED the worst-case frozen UI -- the
 -- precise thing the 20s value existed to prevent.
 NotionAPI.MAX_TOTAL_RETRY_SLEEP = 60
@@ -68,7 +68,7 @@ end
 -- spend another request.
 --
 -- should_abort is optional by design. Paths with no sync in progress (the
--- database picker) leave it unset and sleep uninterrupted, exactly as before.
+-- pickers) leave it unset and sleep uninterrupted, exactly as before.
 function NotionAPI:waitFor(seconds)
     local remaining = seconds or 0
     while remaining > 0 do
@@ -208,7 +208,7 @@ function NotionAPI:search(object, start_cursor)
     end
     -- Deliberately no sort. /v1/search takes `sort` (singular) with a restricted
     -- set of timestamps, and getting that wrong is a 400 that would break the
-    -- database picker entirely. The picker sorts by name client-side instead,
+    -- pickers entirely. They sort by name client-side instead,
     -- which costs nothing and cannot fail.
     return self:apiCall("POST", "/v1/search", body)
 end
@@ -320,14 +320,18 @@ function NotionAPI.rootPages(pages)
         if type(page) == "table" and page.id ~= nil then present[id_key(page.id)] = true end
     end
 
-    local roots = {}
+    -- De-duplicated: search is unsorted, so a page edited between two cursor
+    -- requests can come back on both, and would show as two picker rows.
+    local roots, seen = {}, {}
     for _, page in ipairs(pages or {}) do
         local parent = type(page) == "table" and page.parent
         local live = type(page) == "table" and page.id ~= nil
             and page.archived ~= true and page.in_trash ~= true
         if live and type(parent) == "table" then
-            if parent.type == "workspace"
-                or (parent.type == "page_id" and not present[id_key(parent.page_id)]) then
+            local key = id_key(page.id)
+            if not seen[key] and (parent.type == "workspace"
+                or (parent.type == "page_id" and not present[id_key(parent.page_id)])) then
+                seen[key] = true
                 roots[#roots + 1] = page
             end
         end

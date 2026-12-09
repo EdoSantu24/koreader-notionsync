@@ -55,8 +55,8 @@ function NotionSync:init()
 
   self.selected_databases = self.settings:readSetting "selected_databases" or {}
   -- Page trees, synced after the databases (PLAN.md section 4):
-  -- { { id, name, excluded = { [id] = true } }, ... }. Only read here; the
-  -- picker that writes it is PLAN.md Phase 4.
+  -- { { id, name, excluded = { [id] = true } }, ... }, written by
+  -- showPageSelector.
   self.selected_pages = self.settings:readSetting "selected_pages" or {}
   -- A default only: an explicitly chosen save directory is never overridden, so
   -- upgrading cannot move anyone's library out from under them.
@@ -576,8 +576,14 @@ function NotionSync:showPageSelector()
       return
     end
     if #pages == 0 and #self.selected_pages == 0 then
+      -- A search cut short before it reached any top-level page is not the
+      -- same as nothing being shared, and must not be reported as that.
+      local text = _ "No pages found. In Notion, share a page with the integration first."
+      if truncated then
+        text = _ "No top-level page found before the search limit was reached."
+      end
       UIManager:show(InfoMessage:new {
-        text = _ "No pages found. In Notion, share a page with the integration first.",
+        text = text,
         timeout = 5,
       })
       return
@@ -789,8 +795,8 @@ end
 -- what they had (D7), and running them first means a database that is also
 -- inside a tree stays where it always was (D8, first claim wins).
 --
--- selected_pages may have been edited by hand until the Phase 4 picker exists,
--- so an entry without an id is skipped rather than allowed to throw.
+-- selected_pages is a settings file and can be edited by hand (or damaged), so
+-- an entry without an id is skipped rather than allowed to throw.
 function NotionSync:collectSources(opts)
   local sources = {}
   for _, db in ipairs(self.selected_databases or {}) do
