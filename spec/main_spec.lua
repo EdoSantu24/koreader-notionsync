@@ -1029,6 +1029,27 @@ describe("syncOnePage_output", function()
         assert_eq(storage.pages.kb.refs, "p1=01_Start_here.epub")
     end)
 
+    -- PR #19 review F3: a page moved to another tree keeps its timestamp, so
+    -- it is unchanged -- but its record must follow it to its new owner.
+    it("an_unchanged_page_takes_its_new_tree_as_owner", function()
+        local stats, storage = run_page(nil, function(storage)
+            storage.pages.kb = { last_edited = EDITED, path = "KB/00_KB.epub", root = "other",
+                refs = "p1=01_Start_here.epub" }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.unchanged, 1)
+        assert_eq(storage.pages.kb.root, "kb")
+    end)
+
+    it("a_page_moved_into_a_selected_database_loses_its_tree", function()
+        local _, storage = run_page({ references = false, root = false, dir = "Concepts",
+            filename = "KB.epub" }, function(storage)
+            storage.pages.kb = { last_edited = EDITED, path = "Concepts/KB.epub", root = "kb" }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(storage.pages.kb.root, nil)
+    end)
+
     it("leaves_a_parent_whose_children_kept_their_names", function()
         local stats = run_page(nil, function(storage)
             storage.pages.kb = { last_edited = EDITED, path = "KB/00_KB.epub", root = "kb",
@@ -1513,6 +1534,18 @@ describe("sync_orphans", function()
             { x = "KB/09_X.epub" })
         assert_not_contains(text, "no longer in Notion")
         assert_eq(storage.pages.x.path, "Two/01_X.epub")
+    end)
+
+    -- PR #19 review F8: a tree database claimed first by a direct selection
+    -- (D8) whose query was cut short has unread rows, not deleted ones.
+    it("does_not_report_when_a_claimed_database_was_cut_short", function()
+        local world = kb_world()
+        world.truncated = { db1 = true }
+        local _, _, _, text = sync_books(world, {
+            databases = { { id = "db1", name = "Concepts" } },
+            pages = { { id = "kb", name = "KB" } },
+        }, { r9 = "KB/03_Concepts/Unread.epub" })
+        assert_not_contains(text, "no longer in Notion")
     end)
 
     it("does_not_report_records_of_directly_selected_databases", function()

@@ -874,6 +874,7 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
     seen = {},      -- normalised id -> true
     trees = {},     -- normalised root id -> { complete, excluded, excluded_ids }
     blocked = {},   -- normalised id -> true: book could not move, do not build
+    partial = {},   -- normalised database id -> true: not every row was read
   }
 
   self:tick(self:progressText(0, run.count, 0, 0, "", _ "Starting..."), true)
@@ -940,7 +941,10 @@ function NotionSync:relocate(run, wanted)
       run.stats.failed_titles[#run.stats.failed_titles + 1] = item.title
     end
   end
-  if result.moved > 0 then self.storage:flushState() end
+  -- Unconditionally (a no-op when nothing changed): a book set aside under a
+  -- temporary name has a record pointing there even when no move finished,
+  -- and losing that record would strand the book where no sync looks.
+  self.storage:flushState()
 end
 
 -- D6: records of a tree that its complete walk no longer reached are reported,
@@ -1020,11 +1024,13 @@ function NotionSync:syncDatabase(run, database, dir, root)
     logger.warn("NotionSync: query failed for", database.name, tostring(pages))
     stats.failed = stats.failed + 1
     stats.failed_titles[#stats.failed_titles + 1] = database.name
+    run.partial[id_key(database.id)] = true
     if tree then tree.complete = false end
     return
   end
   if query_truncated then
     stats.page_limited = stats.page_limited + 1
+    run.partial[id_key(database.id)] = true
     if tree then tree.complete = false end
   end
   for _, page in ipairs(pages) do
@@ -1215,7 +1221,14 @@ function NotionSync:syncTree(run, source)
     excluded = meta.excluded,
     excluded_ids = excluded_ids,
   }
-  for _, node in ipairs(nodes) do run.seen[id_key(node.id)] = true end
+  for _, node in ipairs(nodes) do
+    run.seen[id_key(node.id)] = true
+    -- A database in this tree that an earlier source claimed (D8) and could
+    -- not read in full leaves its missing rows unseen, which is not deletion.
+    if node.kind == "database" and run.partial[id_key(node.id)] then
+      run.trees[id_key(root_id)].complete = false
+    end
+  end
 
   -- Claimed up front, so references are built only to children this tree will
   -- actually sync. A child claimed earlier (D8) renders as a placeholder.
@@ -1293,10 +1306,15 @@ function NotionSync:syncOnePage(ctx)
 
   if not should_sync then
     stats.unchanged = stats.unchanged + 1
-    if reason == "adopted" then
-      -- A record migrated from the old format has no known edit time. Stamp the
-      -- current one now, or it would stay unknown forever and an edit would never
-      -- be detected.
+    local record = self.storage.pages[page.id]
+    -- A record migrated from the old format has no known edit time. Stamp the
+    -- current one now, or it would stay unknown forever and an edit would never
+    -- be detected.
+    --
+    -- A page moved to another tree (or between a tree and a selected database)
+    -- keeps its timestamp, so it reads as unchanged; its owner must still be
+    -- updated, or the orphan check would judge it by the tree it left.
+    if reason == "adopted" or (record and record.root ~= ctx.root) then
       self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root, refs)
     end
     return

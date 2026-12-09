@@ -145,10 +145,14 @@ function Relocate.apply(storage, wanted, opts)
   opts = opts or {}
   local result = { moved = 0, blocked = {} }
 
-  local moves, sources = {}, {}
+  local moves, sources, listed = {}, {}, {}
   for _, want in ipairs(wanted or {}) do
-    local record = want.id ~= nil and storage.pages[want.id]
+    local record = want.id ~= nil and not listed[want.id] and storage.pages[want.id]
     local from = record and record.path
+    -- An id listed twice (an unsorted query can return a page on two cursor
+    -- pages) is one book: a second move would find the first one's result in
+    -- its way and block the page.
+    if want.id ~= nil then listed[want.id] = true end
     if type(from) == "string" and from:find("/", 1, true) and from ~= want.to
       and exists(storage:absolutePath(from)) then
       local move = {
@@ -198,19 +202,40 @@ function Relocate.apply(storage, wanted, opts)
     if not blocked[move] and sources[fold(move.to_abs)] then
       local key = tostring(move.id):gsub("[^%w]", "")
       local temp = dirname(move.from) .. "/.notionsync-move-" .. key .. ".epub"
-      local ok, err = move_one(storage, move.from_abs, storage:absolutePath(temp))
-      if ok then
-        storage:updatePath(move.id, temp)
+      if temp == move.from then
+        -- Left aside by a sync that died mid-move: already where this step
+        -- would put it. Moving it onto itself would have DocSettings purge
+        -- the sidecar it just wrote.
         move.via = temp
+      elseif exists(storage:absolutePath(temp)) then
+        -- Somebody's file, or another sync's leftover: never overwritten.
+        blocked[move] = "occupied"
       else
-        blocked[move] = "failed"
-        logger.warn("NotionRelocate: could not move", move.from, "aside --", err)
+        local ok, err = move_one(storage, move.from_abs, storage:absolutePath(temp))
+        if ok then
+          storage:updatePath(move.id, temp)
+          move.via = temp
+        else
+          blocked[move] = "failed"
+          logger.warn("NotionRelocate: could not move", move.from, "aside --", err)
+        end
       end
     end
   end
 
-  local moved_to = {} -- old folder -> { [new folder] = true }
+  -- Straight moves first: each one vacates a path that a book set aside above
+  -- may be waiting for (A -> B while B -> C). Their own destinations are no
+  -- book's current path, so they never wait on anything.
+  local ordered = {}
   for _, move in ipairs(moves) do
+    if not move.via then ordered[#ordered + 1] = move end
+  end
+  for _, move in ipairs(moves) do
+    if move.via then ordered[#ordered + 1] = move end
+  end
+
+  local moved_to = {} -- old folder -> { [new folder] = true }
+  for _, move in ipairs(ordered) do
     if not blocked[move] then
       local from_abs = move.via and storage:absolutePath(move.via) or move.from_abs
       -- Checked again: a step above that failed may have left it taken. A

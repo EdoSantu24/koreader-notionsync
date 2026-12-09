@@ -164,6 +164,80 @@ describe("relocate_moves", function()
     end)
 end)
 
+-- PR #19 review F1, F2, F5.
+describe("relocate_review_fixes", function()
+    -- F1: not a cycle, a chain. A waits for B's path, which B vacates by a
+    -- straight move -- in whichever order the two were listed.
+    it("follows_a_chain_listed_in_either_order", function()
+        for _, order in ipairs({ { 1, 2 }, { 2, 1 } }) do
+            with_books({ p1 = "DB/Draft.epub", p2 = "DB/Report.epub" }, function(storage, abs)
+                local moves = {
+                    { id = "p1", title = "Report", to = "DB/Report.epub" },
+                    { id = "p2", title = "Report (old)", to = "DB/Report_old.epub" },
+                }
+                local result = Relocate.apply(storage, { moves[order[1]], moves[order[2]] })
+                assert_eq(result.moved, 2, "order " .. order[1])
+                assert_eq(#result.blocked, 0)
+                assert_eq(storage.pages.p1.path, "DB/Report.epub")
+                assert_eq(storage.pages.p2.path, "DB/Report_old.epub")
+                assert_true(has(abs "DB/Report_old.sdr/metadata.epub.lua"))
+                for path in pairs(h.fake_fs) do
+                    assert_false(path:find(".notionsync-move", 1, true) ~= nil, "stranded: " .. path)
+                end
+            end)
+        end
+    end)
+
+    -- F2: a temporary name already taken is never overwritten.
+    it("never_overwrites_a_file_at_the_temporary_name", function()
+        with_books({ p1 = "KB/01_A.epub", p2 = "KB/02_B.epub" }, function(storage, abs)
+            h.fake_file(abs "KB/.notionsync-move-p1.epub")
+            local result = Relocate.apply(storage, {
+                { id = "p1", title = "B", to = "KB/02_B.epub" },
+                { id = "p2", title = "A", to = "KB/01_A.epub" },
+            })
+            local reasons = {}
+            for _, b in ipairs(result.blocked) do reasons[b.id] = b.reason end
+            assert_eq(reasons.p1, "occupied")
+            assert_true(has(abs "KB/01_A.epub"), "p1 left in place")
+            assert_true(has(abs "KB/.notionsync-move-p1.epub"), "the stray file survives")
+        end)
+    end)
+
+    -- F2: a book left aside by a sync that died mid-move finishes its move
+    -- with its sidecar, instead of being moved onto itself and purged.
+    it("finishes_a_move_left_at_the_temporary_name", function()
+        with_books({
+            p1 = "KB/.notionsync-move-p1.epub",
+            p2 = "KB/01_A.epub",
+        }, function(storage, abs)
+            local result = Relocate.apply(storage, {
+                { id = "p1", title = "A", to = "KB/01_A.epub" },
+                { id = "p2", title = "B", to = "KB/02_B.epub" },
+            })
+            assert_eq(result.moved, 2)
+            assert_eq(storage.pages.p1.path, "KB/01_A.epub")
+            assert_true(has(abs "KB/01_A.sdr/metadata.epub.lua"), "p1's sidecar kept")
+            assert_true(has(abs "KB/02_B.sdr/metadata.epub.lua"))
+            for _, call in ipairs(h.DocSettings.calls) do
+                assert_true(call[1] ~= call[2], "updateLocation onto itself: " .. call[1])
+            end
+        end)
+    end)
+
+    -- F5: the same id twice is one book, not a collision with itself.
+    it("treats_an_id_listed_twice_as_one_book", function()
+        with_books({ p1 = "DB/Old.epub" }, function(storage)
+            local result = Relocate.apply(storage, {
+                { id = "p1", title = "New", to = "DB/New.epub" },
+                { id = "p1", title = "New", to = "DB/New.epub" },
+            })
+            assert_eq(result.moved, 1)
+            assert_eq(#result.blocked, 0)
+        end)
+    end)
+end)
+
 describe("relocate_guards", function()
     -- Records written before Phase 1 hold a bare filename: not a location.
     it("does_not_read_a_bare_filename_record_as_a_move", function()
