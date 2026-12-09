@@ -60,3 +60,18 @@ databases among them.
 (`frontend/apps/filemanager/filemanager.lua:950-959`) calls `updateLocation`,
 then `updateItem` for a file or `updateItemsByPath` for a folder, and also
 `folder_shortcuts:updateItemsByPath` for folders.
+
+Details relied on by `relocate.lua` (read at the tag, 2026-12-09):
+
+- `DocSettings.updateLocation` is dot-called and file-only (no folder branch);
+  it returns early without a sidecar, creates the destination sidecar folder,
+  replaces an existing one (keeping `.old`), and skips a real move in `hash`
+  mode (the hash is of the content, so it still matches).
+- History and collections are keyed by **realpath**. `ReadHistory:updateItem`
+  matches exactly and flushes itself. `ReadCollection:updateItem` realpaths the
+  new path and throws if it does not exist yet, so it must run after the move.
+- `FileManagerShortcuts:updateItemsByPath` gsubs with the old path as an
+  unanchored Lua pattern. Its table is `G_reader_settings`'
+  `folder_shortcuts` (read with a default, so shared), and it does not flush.
+- The file manager moves with `/bin/mv`; KOReader removes empty folders with
+  `lfs.rmdir` (`util.removePath`) or `os.remove`.

@@ -24,6 +24,7 @@ local NotionEpub = dofile(plugin_dir .. "epub.lua")
 local NotionXhtml = dofile(plugin_dir .. "xhtml.lua")
 local NotionBlockTree = dofile(plugin_dir .. "blocktree.lua")
 local NotionPageTree = dofile(plugin_dir .. "pagetree.lua")
+local NotionRelocate = dofile(plugin_dir .. "relocate.lua")
 local ImageManager = dofile(plugin_dir .. "imagemanager.lua")
 
 local NotionSync = WidgetContainer:extend {
@@ -743,6 +744,10 @@ function NotionSync:runSync(opts)
     duplicates = {},    -- D8: { title, ... } reached twice, synced once
     clashes = {},       -- { { name, dir, holder }, ... } trees not synced: root folder in use
     excluded = 0,       -- D4: count of subpages left out on purpose
+    -- Phase 5.
+    moved = 0,          -- books renamed or moved to their page's new path
+    deferred = {},      -- { title, ... } not moved: open in the reader
+    orphans = {},       -- { filename, ... } no longer in Notion, kept (D6)
   }
 
   local image_manager = ImageManager:new()
@@ -863,6 +868,12 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
     -- Top-level folders taken so far, lowercased: the user partition is FAT32,
     -- which does not tell "Notes" from "notes".
     top_dirs = {},
+    -- Phase 5. Every id a source listed this run, synced or not; the orphan
+    -- check reads it only after every source has run, so a page that moved
+    -- from one selected tree to another is not mistaken for a deleted one.
+    seen = {},      -- normalised id -> true
+    trees = {},     -- normalised root id -> { complete, excluded, excluded_ids }
+    blocked = {},   -- normalised id -> true: book could not move, do not build
   }
 
   self:tick(self:progressText(0, run.count, 0, 0, "", _ "Starting..."), true)
@@ -895,6 +906,81 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
 
     if stats.cancelled then break end
   end
+
+  -- Only after a run that went all the way: a cancelled one has not seen
+  -- everything, and the debug sync deliberately looks at almost nothing.
+  if not stats.cancelled and not opts.max_pages and not opts.max_sources
+    and next(run.trees) ~= nil then
+    self:findOrphans(run)
+    self.storage:flushState()
+  end
+end
+
+-- The book open in the reader, if any. The plugin is loaded in both the file
+-- manager and the reader; only the reader has a document.
+function NotionSync:openDocument()
+  local document = self.ui and self.ui.document
+  return type(document) == "table" and document.file or nil
+end
+
+-- Moves the books of `wanted` ({ id, title, to }) whose page now lives
+-- elsewhere, before any of them is built, so shouldSync finds each one where
+-- it belongs (relocate.lua). Pages already claimed by an earlier source are
+-- the caller's to leave out.
+function NotionSync:relocate(run, wanted)
+  local result = NotionRelocate.apply(self.storage, wanted, { open_file = self:openDocument() })
+  run.stats.moved = run.stats.moved + result.moved
+  for _, item in ipairs(result.blocked) do
+    run.blocked[id_key(item.id)] = true
+    if item.reason == "open" then
+      run.stats.deferred[#run.stats.deferred + 1] = item.title
+    else
+      -- The page is not synced this time, so it is a problem, not a note.
+      run.stats.failed = run.stats.failed + 1
+      run.stats.failed_titles[#run.stats.failed_titles + 1] = item.title
+    end
+  end
+  if result.moved > 0 then self.storage:flushState() end
+end
+
+-- D6: records of a tree that its complete walk no longer reached are reported,
+-- never deleted.
+--
+-- Only trees whose walk AND every database query inside them were complete:
+-- a cap, a failed listing or a page-limited database would otherwise look like
+-- pages deleted in Notion. Excluded subtrees (D4) are not walked, so their
+-- records are matched by id and by the excluded path prefixes the walk reports.
+--
+-- A record whose book is no longer on the device is dropped instead: there is
+-- nothing left to report, and keeping it would report it forever.
+function NotionSync:findOrphans(run)
+  local orphans = {}
+  for page_id, record in pairs(self.storage.pages) do
+    local tree = record.root ~= nil and run.trees[id_key(record.root)]
+    if tree and tree.complete and not run.seen[id_key(page_id)]
+      and not tree.excluded_ids[id_key(page_id)] then
+      local path = type(record.path) == "string" and record.path or ""
+      local excluded = false
+      for _, ex in ipairs(tree.excluded) do
+        if path == ex.path .. ".epub" or path:sub(1, #ex.path + 1) == ex.path .. "/" then
+          excluded = true
+          break
+        end
+      end
+      if not excluded then
+        if path ~= "" and util.pathExists(self.storage:absolutePath(path)) then
+          orphans[#orphans + 1] = path
+        else
+          self.storage:forget(page_id)
+        end
+      end
+    end
+  end
+  table.sort(orphans)
+  for _, path in ipairs(orphans) do
+    logger.info("NotionSync: no longer in Notion, kept on device:", path)
+    run.stats.orphans[#run.stats.orphans + 1] = path:match "[^/]+$"
+  end
 end
 
 -- The body every database goes through, whether selected directly or found in a
@@ -926,15 +1012,23 @@ function NotionSync:syncDatabase(run, database, dir, root)
     stats.cancelled = true
     return
   end
+  -- A tree is checked for orphans only if every database in it was read in
+  -- full; a missing row would otherwise be reported as deleted.
+  local tree = root ~= nil and run.trees[id_key(root)]
   if not ok_query then
     -- A whole database dropping out is counted, not merely logged.
     logger.warn("NotionSync: query failed for", database.name, tostring(pages))
     stats.failed = stats.failed + 1
     stats.failed_titles[#stats.failed_titles + 1] = database.name
+    if tree then tree.complete = false end
     return
   end
   if query_truncated then
     stats.page_limited = stats.page_limited + 1
+    if tree then tree.complete = false end
+  end
+  for _, page in ipairs(pages) do
+    if page.id ~= nil then run.seen[id_key(page.id)] = true end
   end
 
   local page_count = #pages
@@ -955,6 +1049,22 @@ function NotionSync:syncDatabase(run, database, dir, root)
   end
   local filenames = self.storage:resolveFilenames(entries, ".epub")
 
+  -- A row renamed in Notion, or a tree database whose folder moved, takes its
+  -- book along (Phase 5). Rows an earlier source claimed are not this
+  -- database's to move (D8).
+  local wanted = {}
+  for i = 1, page_count do
+    local id = pages[i].id
+    if id ~= nil and filenames[id] and not run.claimed[id_key(id)] then
+      wanted[#wanted + 1] = {
+        id = id,
+        title = titles[i],
+        to = self.storage:relativePath(filenames[id], dir),
+      }
+    end
+  end
+  self:relocate(run, wanted)
+
   for page_index = 1, page_count do
     local page = pages[page_index]
     local title = titles[page_index]
@@ -968,7 +1078,10 @@ function NotionSync:syncDatabase(run, database, dir, root)
       break
     end
 
-    if page.id == nil or self:claim(run, page.id, title) then
+    if page.id ~= nil and run.blocked[id_key(page.id)] then
+      logger.info("NotionSync: not building, its book could not move:", tostring(title))
+      self:claim(run, page.id, title)
+    elseif page.id == nil or self:claim(run, page.id, title) then
       self:guardedSyncOnePage(run, {
         page = page,
         title = title,
@@ -1086,6 +1199,24 @@ function NotionSync:syncTree(run, source)
 
   note_walk(stats, source, meta)
 
+  -- Notion's form of the root id (see PageTree.walk), not the setting's, so the
+  -- records of one tree carry one root however it was selected.
+  local root_id = nodes[1].id
+
+  -- The orphan check's view of this tree. A capped, failed or aborted walk
+  -- must not report anything (meta.complete); syncDatabase clears `complete`
+  -- if a database inside was not read in full.
+  local excluded_ids = {}
+  for id, on in pairs(source.excluded or {}) do
+    if on then excluded_ids[id_key(id)] = true end
+  end
+  run.trees[id_key(root_id)] = {
+    complete = meta.complete,
+    excluded = meta.excluded,
+    excluded_ids = excluded_ids,
+  }
+  for _, node in ipairs(nodes) do run.seen[id_key(node.id)] = true end
+
   -- Claimed up front, so references are built only to children this tree will
   -- actually sync. A child claimed earlier (D8) renders as a placeholder.
   local kept = {}
@@ -1094,9 +1225,21 @@ function NotionSync:syncTree(run, source)
   end
   local references = NotionPageTree.references(kept)
   local author = nodes[1].title
-  -- Notion's form of the root id (see PageTree.walk), not the setting's, so the
-  -- records of one tree carry one root however it was selected.
-  local root_id = nodes[1].id
+
+  -- Every page whose book is elsewhere moves before anything is built, as one
+  -- batch, because a reorder is a set of renames that only make sense together
+  -- (two siblings swapping names). Database rows move with their database.
+  local wanted = {}
+  for _, node in ipairs(kept) do
+    if node.kind == "page" then
+      wanted[#wanted + 1] = {
+        id = node.id,
+        title = node.title,
+        to = self.storage:relativePath(node.filename, node.dir),
+      }
+    end
+  end
+  self:relocate(run, wanted)
 
   local node_count = #kept
   if opts.max_pages and opts.max_pages < node_count then
@@ -1111,7 +1254,9 @@ function NotionSync:syncTree(run, source)
       break
     end
 
-    if node.kind == "database" then
+    if run.blocked[id_key(node.id)] then
+      logger.info("NotionSync: not building, its book could not move:", tostring(node.title))
+    elseif node.kind == "database" then
       self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, root_id)
     else
       self:guardedSyncOnePage(run, {
@@ -1140,8 +1285,11 @@ function NotionSync:syncOnePage(ctx)
   local stats = ctx.stats
 
   local last_edited = page.last_edited_time
+  -- What this page says about its children, so a parent whose children were
+  -- renamed or reordered is rebuilt even though its own timestamp is not.
+  local refs = NotionPageTree.signature(ctx.references)
   local should_sync, reason = self.storage:shouldSync(
-    page.id, last_edited, ctx.filename, ctx.dir)
+    page.id, last_edited, ctx.filename, ctx.dir, refs)
 
   if not should_sync then
     stats.unchanged = stats.unchanged + 1
@@ -1149,12 +1297,12 @@ function NotionSync:syncOnePage(ctx)
       -- A record migrated from the old format has no known edit time. Stamp the
       -- current one now, or it would stay unknown forever and an edit would never
       -- be detected.
-      self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root)
+      self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root, refs)
     end
     return
   end
 
-  local is_update = reason == "edited"
+  local is_update = reason == "edited" or reason == "relinked"
 
   local function detail(text)
     return self:progressText(ctx.source_index, ctx.source_count,
@@ -1235,7 +1383,7 @@ function NotionSync:syncOnePage(ctx)
 
   if build_ok then
     -- Recorded only after the archive was written AND verified.
-    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root)
+    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root, refs)
     if is_update then
       stats.updated = stats.updated + 1
     else
@@ -1320,6 +1468,18 @@ function NotionSync:showSyncReport(stats, image_manager)
   end
   if stats.excluded > 0 then
     lines[#lines + 1] = T(_ "%1 subpage(s) excluded", stats.excluded)
+  end
+  -- Phase 5. Reading progress went with every moved book, so this is a note.
+  if stats.moved > 0 then
+    lines[#lines + 1] = T(_ "%1 book(s) renamed or moved", stats.moved)
+  end
+  if #stats.deferred > 0 then
+    lines[#lines + 1] = T(_ "Renamed once closed: %1", abbreviated(stats.deferred))
+  end
+  -- D6: reported, never deleted. Deleting the file makes the line go away.
+  if #stats.orphans > 0 then
+    lines[#lines + 1] = T(_ "%1 page(s) no longer in Notion, kept on device: %2",
+      #stats.orphans, abbreviated(stats.orphans))
   end
 
   local unsupported = {}

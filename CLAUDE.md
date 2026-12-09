@@ -51,6 +51,7 @@ Releases: push to `main` produces a dev artifact; pushing a `v*` tag produces a 
 - `epub.lua` — EPUB 2 assembly via KOReader's `ffi/archiver`: streams images, writes the package documents, verifies the archive.
 - `imagemanager.lua` — fetches image bytes into memory (`fetch(url) -> content, content_type`). Deliberately knows nothing about the filesystem.
 - `storage.lua` — filesystem layout, filename sanitisation, sync-history file. It does **not** write EPUBs; that is `epub.lua`'s job.
+- `relocate.lua` — moves a book whose page now lives at a different path (rename, reorder, move, file -> folder), carrying KOReader's sidecar, history and collections the way the file manager does. Runs before anything is built, as one batch per tree or database, through a temporary name for cycles; never overwrites, and skips the book open in the reader.
 
 There is no Markdown anywhere in the pipeline any more. `converter.lua` and the vendored `markdown.lua` were deleted: routing through a Markdown 1.0.1 parser was the cause of most known bugs, and it cost 1212 lines to keep.
 
@@ -123,14 +124,19 @@ saved; `syncNow` refuses only when neither list has anything.
 ### Sync state
 
 `<settings dir>/notionsync_state.lua` (a `LuaSettings` file), keyed by Notion page
-id: `{ last_edited, path, synced_at }`.
+id: `{ last_edited, path, root, refs, synced_at }`. `path` is relative to `save_dir`
+(a bare filename in records from before page trees: never read as a move); `root`
+is the owning tree; `refs` is `PageTree.signature` of a parent's `-> child` lines,
+and a change rebuilds it (reason `relinked`), because renaming or deleting a child
+does not move the parent's timestamp. After a complete run, a tree's records not
+seen are reported as no longer in Notion and never deleted (D6, D12).
 
 It lives in the settings directory, **not** in `save_dir`, so changing the save
 directory does not throw the history away. A missing output file is detected
 separately, so deleting a book always re-syncs it regardless of timestamps.
 
 `storage:shouldSync(page_id, last_edited, filename, database_name)` returns
-`should_sync, reason` where reason is one of `new`, `missing`, `edited`,
+`should_sync, reason` where reason is one of `new`, `missing`, `edited`, `relinked`,
 `unchanged`, `adopted`. Comparison is **exact string equality** on
 `last_edited_time` — Notion returns a canonical ISO 8601 form, so there is nothing
 to gain from parsing it and no timezone handling to get wrong. The trade is that

@@ -402,4 +402,21 @@ function PageTree.references(nodes)
   return refs
 end
 
+-- signature(refs) -> string or nil
+--
+-- A page's references as one comparable string, stored in its sync record so
+-- a parent is rebuilt when what it says about its children changes (Phase 5).
+-- Sorted by id because pairs() order is not stable between runs. nil for a
+-- page with no references, which is what a leaf or a database row records.
+function PageTree.signature(refs)
+  if type(refs) ~= "table" then return nil end
+  local lines = {}
+  for id, name in pairs(refs) do
+    lines[#lines + 1] = tostring(id) .. "=" .. tostring(name)
+  end
+  if #lines == 0 then return nil end
+  table.sort(lines)
+  return table.concat(lines, "\n")
+end
+
 return PageTree

@@ -22,6 +22,7 @@ local function fake_stats(over)
         page_limited = 0,
         failed_titles = {}, unsupported = {}, cancelled = false,
         tree_limited = {}, duplicates = {}, clashes = {}, excluded = 0,
+        moved = 0, deferred = {}, orphans = {},
     }
     for k, v in pairs(over or {}) do s[k] = v end
     return s
@@ -506,6 +507,9 @@ end
 --   children  = { [id] = { block, ... } }            child_page / child_database
 --   fail_children = { [id] = reason },
 --   on_get_page = function() end,                    hook, runs before answering
+--   truncated = { [db_id] = true },                  getAllPages hit its limit
+--   setup     = function(storage) end,               runs before the sync
+--   ui        = { document = { file = path } },      a book open in the reader
 -- }
 local function world_api(world)
     return {
@@ -518,7 +522,7 @@ local function world_api(world)
             for i, row in ipairs(rows) do
                 out[i] = { id = row[1], last_edited_time = EDITED, properties = title_props(row[2]) }
             end
-            return true, out, false
+            return true, out, (world.truncated or {})[db_id] or false
         end,
         getPage = function(_, id)
             if world.on_get_page then world.on_get_page() end
@@ -565,6 +569,7 @@ local function sync(world, selection, opts)
         selected_databases = selection.databases or {},
         selected_pages = selection.pages or {},
         max_pages_per_database = 200,
+        ui = world.ui,
         syncOnePage = function(_, ctx)
             calls[#calls + 1] = ctx
             by_id[ctx.page.id] = ctx
@@ -575,6 +580,7 @@ local function sync(world, selection, opts)
         end,
     }, { __index = Sync })
     world.syncer = s
+    if world.setup then world.setup(s.storage) end
     s:runSync(opts or {})
     return calls, by_id, stats, h.shown[#h.shown].text
 end
@@ -1010,6 +1016,29 @@ describe("syncOnePage_output", function()
         assert_eq(storage.pages.kb.root, nil)
     end)
 
+    -- Phase 5: a child renamed in Notion leaves the parent's timestamp alone,
+    -- so the parent is rebuilt because what it says about its children changed.
+    it("rebuilds_a_parent_whose_child_was_renamed", function()
+        local stats, storage, xhtml = run_page(nil, function(storage)
+            storage.pages.kb = { last_edited = EDITED, path = "KB/00_KB.epub", root = "kb",
+                refs = "p1=02_Start_here.epub" }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.updated, 1)
+        assert_contains(xhtml, "-&gt; 01_Start_here.epub")
+        assert_eq(storage.pages.kb.refs, "p1=01_Start_here.epub")
+    end)
+
+    it("leaves_a_parent_whose_children_kept_their_names", function()
+        local stats = run_page(nil, function(storage)
+            storage.pages.kb = { last_edited = EDITED, path = "KB/00_KB.epub", root = "kb",
+                refs = "p1=01_Start_here.epub" }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.unchanged, 1)
+        assert_eq(stats.updated, 0)
+    end)
+
     it("a_page_that_throws_costs_one_page", function()
         local s = setmetatable({
             syncOnePage = function(_, ctx)
@@ -1291,5 +1320,212 @@ describe("picker_review_fixes", function()
         rows()[1][1].callback()
         rows()[#rows()][1].callback()
         assert_eq(#saved.selected_pages, 0)
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- renames, moves, orphans (PLAN.md Phase 5)
+--------------------------------------------------------------------------------
+--
+-- The real walk and relocate.lua over the fake filesystem; syncOnePage is still
+-- the recorder, so what is asserted is where books are before anything is built.
+
+local NS = "/tmp/notion_sync"
+local function at(rel) return NS .. "/" .. rel end
+
+-- books = { [id] = "relative/path.epub" } recorded as tree "kb"'s unless
+-- roots[id] says otherwise (false for a directly selected database). Each has
+-- its book and a sidecar on the fake device.
+local function sync_books(world, selection, books, opts, roots)
+    local restore = h.reset_books()
+    world.setup = function(storage)
+        h.fake_fs[NS] = "directory"
+        for id, rel in pairs(books) do
+            local root = "kb"
+            if roots and roots[id] ~= nil then root = roots[id] or nil end
+            storage.pages[id] = { last_edited = EDITED, path = rel, root = root }
+            h.fake_file(at(rel))
+            local _, sidecar = h.sidecar(at(rel))
+            h.fake_file(sidecar)
+        end
+        if world.after_setup then world.after_setup(storage) end
+    end
+    local result = { pcall(sync, world, selection, opts) }
+    restore()
+    if not result[1] then error(result[2], 0) end
+    return result[2], result[3], result[4], result[5], world.syncer.storage
+end
+
+local function has(rel) return h.fake_fs[at(rel)] ~= nil end
+local KB = { pages = { { id = "kb", name = "KB" } } }
+
+describe("sync_renames", function()
+    -- The on-device check of Phase 5: reorder two Foundation subpages.
+    it("a_reorder_moves_both_books_before_building", function()
+        local world = kb_world()
+        world.children.p2 = { page_block("p4", "Other", false), page_block("p3", "Child", false) }
+        local _, by_id, stats, text, storage = sync_books(world, KB, {
+            p3 = "KB/02_Foundation/01_Child.epub",
+            p4 = "KB/02_Foundation/02_Other.epub",
+        })
+        assert_eq(by_id.p3.filename, "02_Child.epub")
+        assert_true(has "KB/02_Foundation/02_Child.epub")
+        assert_true(has "KB/02_Foundation/02_Child.sdr/metadata.epub.lua", "sidecar followed")
+        assert_true(has "KB/02_Foundation/01_Other.epub")
+        assert_true(has "KB/02_Foundation/01_Other.sdr/metadata.epub.lua")
+        assert_eq(storage.pages.p3.path, "KB/02_Foundation/02_Child.epub")
+        assert_eq(storage.pages.p4.path, "KB/02_Foundation/01_Other.epub")
+        assert_eq(stats.moved, 2)
+        assert_contains(text, "2 book(s) renamed or moved")
+        assert_eq(by_id.p2.references.p3, "02_Child.epub", "the parent is handed the new names")
+    end)
+
+    -- A page inserted at the top renumbers everything after it, a database
+    -- folder included; its rows follow it.
+    it("a_renamed_ancestor_moves_pages_and_database_rows", function()
+        local world = kb_world()
+        table.insert(world.children.kb, 1, page_block("p0", "Alpha", false))
+        local _, _, stats, _, storage = sync_books(world, KB, {
+            p1 = "KB/01_Start_here.epub",
+            p2 = "KB/02_Foundation/00_Foundation.epub",
+            p3 = "KB/02_Foundation/01_Child.epub",
+            r1 = "KB/03_Concepts/Row_one.epub",
+        })
+        assert_eq(storage.pages.p1.path, "KB/02_Start_here.epub")
+        assert_eq(storage.pages.p2.path, "KB/03_Foundation/00_Foundation.epub")
+        assert_eq(storage.pages.p3.path, "KB/03_Foundation/01_Child.epub")
+        assert_eq(storage.pages.r1.path, "KB/04_Concepts/Row_one.epub")
+        assert_true(has "KB/04_Concepts/Row_one.sdr/metadata.epub.lua")
+        assert_false(has "KB/02_Foundation", "emptied folder removed")
+        assert_false(has "KB/03_Concepts/Row_one.epub")
+        assert_eq(stats.moved, 4)
+    end)
+
+    it("a_leaf_that_gains_a_subpage_moves_into_its_folder", function()
+        local world = kb_world()
+        world.children.kb[1] = page_block("p1", "Start here", true)
+        world.children.p1 = { page_block("p5", "Sub", false) }
+        local _, by_id, _, _, storage = sync_books(world, KB, { p1 = "KB/01_Start_here.epub" })
+        assert_eq(by_id.p1.dir, "KB/01_Start_here")
+        assert_eq(storage.pages.p1.path, "KB/01_Start_here/00_Start_here.epub")
+        assert_true(has "KB/01_Start_here/00_Start_here.sdr/metadata.epub.lua")
+        assert_false(has "KB/01_Start_here.epub")
+    end)
+
+    -- Scope decision (2026-12-09): rows of directly selected databases too.
+    it("a_renamed_row_of_a_selected_database_keeps_its_book", function()
+        local world = { databases = { dbA = { { "a1", "New title" } } } }
+        local _, _, stats, _, storage = sync_books(world,
+            { databases = { { id = "dbA", name = "Reading List" } } },
+            { a1 = "Reading_List/Old_title.epub" }, nil, { a1 = false })
+        assert_eq(storage.pages.a1.path, "Reading_List/New_title.epub")
+        assert_true(has "Reading_List/New_title.sdr/metadata.epub.lua")
+        assert_eq(stats.moved, 1)
+    end)
+
+    it("defers_a_book_open_in_the_reader_and_does_not_build_it", function()
+        local world = kb_world()
+        world.children.p2 = { page_block("p4", "Other", false), page_block("p3", "Child", false) }
+        world.ui = { document = { file = at "KB/02_Foundation/01_Child.epub" } }
+        local _, by_id, stats, text, storage = sync_books(world, KB, {
+            p3 = "KB/02_Foundation/01_Child.epub",
+            p4 = "KB/02_Foundation/02_Other.epub",
+        })
+        assert_eq(by_id.p3, nil, "not built at the new path")
+        assert_true(by_id.p4 ~= nil, "a sibling whose name is free still moves")
+        assert_eq(storage.pages.p4.path, "KB/02_Foundation/01_Other.epub")
+        assert_eq(storage.pages.p3.path, "KB/02_Foundation/01_Child.epub")
+        assert_contains(text, "Renamed once closed: Child")
+        assert_eq(#stats.deferred, 1)
+    end)
+
+    it("reports_a_book_that_cannot_move_as_a_problem", function()
+        local world = kb_world()
+        local _, by_id, stats = sync_books(world, KB, {
+            p1 = "KB/09_Start_here.epub",
+            -- Somebody else's file where the book should go.
+            stray = "KB/01_Start_here.epub",
+        }, nil, { stray = false })
+        assert_eq(by_id.p1, nil)
+        assert_eq(stats.failed, 1)
+        assert_eq(stats.failed_titles[1], "Start here")
+    end)
+
+    -- Legacy records hold a bare filename: not a location, so not a move.
+    it("does_not_move_a_record_written_before_phase_1", function()
+        local world = { databases = { dbA = { { "a1", "Alpha" } } } }
+        local _, _, stats, _, storage = sync_books(world,
+            { databases = { { id = "dbA", name = "A" } } },
+            { a1 = "Alpha.epub" }, nil, { a1 = false })
+        assert_eq(stats.moved, 0)
+        assert_true(has "Alpha.epub")
+        assert_eq(storage.pages.a1.path, "Alpha.epub")
+    end)
+end)
+
+describe("sync_orphans", function()
+    it("reports_a_page_no_longer_in_notion_and_keeps_it", function()
+        local _, _, _, text, storage = sync_books(kb_world(), KB, { gone = "KB/05_Gone.epub" })
+        assert_contains(text, "1 page(s) no longer in Notion, kept on device: 05_Gone.epub")
+        assert_true(has "KB/05_Gone.epub", "D6: never deleted")
+        assert_true(storage.pages.gone ~= nil, "still recorded, so it is reported again")
+    end)
+
+    -- Nothing left to report, and keeping it would report it forever.
+    it("forgets_a_record_whose_book_was_deleted", function()
+        local world = kb_world()
+        world.after_setup = function() h.fake_fs[at "KB/05_Gone.epub"] = nil end
+        local _, _, _, text, storage = sync_books(world, KB, { gone = "KB/05_Gone.epub" })
+        assert_not_contains(text, "no longer in Notion")
+        assert_eq(storage.pages.gone, nil)
+    end)
+
+    it("does_not_report_after_an_incomplete_walk", function()
+        local world = kb_world()
+        world.fail_children = { p2 = "boom" }
+        local _, _, _, text = sync_books(world, KB, { gone = "KB/05_Gone.epub" })
+        assert_not_contains(text, "no longer in Notion")
+    end)
+
+    it("does_not_report_when_a_database_in_the_tree_was_cut_short", function()
+        local world = kb_world()
+        world.truncated = { db1 = true }
+        local _, _, _, text = sync_books(world, KB, { gone = "KB/03_Concepts/Old_row.epub" })
+        assert_not_contains(text, "no longer in Notion")
+    end)
+
+    it("does_not_report_excluded_subtrees", function()
+        local _, _, _, text = sync_books(kb_world(),
+            { pages = { { id = "kb", name = "KB", excluded = { p2 = true } } } },
+            {
+                p2 = "KB/02_Foundation/00_Foundation.epub",
+                p3 = "KB/02_Foundation/01_Child.epub",
+            })
+        assert_not_contains(text, "no longer in Notion")
+    end)
+
+    it("does_not_report_a_page_that_moved_to_another_selected_tree", function()
+        local world = kb_world()
+        world.pages.t2 = "Two"
+        world.children.t2 = { page_block("x", "X", false) }
+        local _, _, _, text, storage = sync_books(world,
+            { pages = { { id = "kb", name = "KB" }, { id = "t2", name = "Two" } } },
+            { x = "KB/09_X.epub" })
+        assert_not_contains(text, "no longer in Notion")
+        assert_eq(storage.pages.x.path, "Two/01_X.epub")
+    end)
+
+    it("does_not_report_records_of_directly_selected_databases", function()
+        local world = { databases = { dbA = { { "a1", "Alpha" } } } }
+        local _, _, _, text = sync_books(world,
+            { databases = { { id = "dbA", name = "A" } } },
+            { gone = "A/Gone.epub" }, nil, { gone = false })
+        assert_not_contains(text, "no longer in Notion")
+    end)
+
+    it("does_not_report_during_a_debug_sync", function()
+        local _, _, _, text = sync_books(kb_world(), KB, { gone = "KB/05_Gone.epub" },
+            { max_pages = 1 })
+        assert_not_contains(text, "no longer in Notion")
     end)
 end)

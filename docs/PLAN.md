@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-4 done. Phase 5 next; do not release before it.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-4 done. Phase 5 implemented, awaiting on-device check and review; do not release before it is done.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -205,7 +205,7 @@ Evidence and method in `docs/notion-api-facts.md`.
     column is not synced either. Revive both if one turns up in a real tree.
   - An empty database selection is now allowed (pages-only setups).
 
-### Phase 5: Renames, moves, orphans
+### Phase 5: Renames, moves, orphans -- IMPLEMENTED 2026-12-09, device check pending
 - Same page id at a new path: rename the file and carry KOReader's metadata
   across the way the file manager does (`DocSettings.updateLocation`, then
   `ReadHistory` / `ReadCollection` `updateItem`; the `...ByPath` variants and
@@ -217,6 +217,19 @@ Evidence and method in `docs/notion-api-facts.md`.
   every cap hit would look like mass deletion.
 - *Done when:* specs cover rename, reorder, file->folder, incomplete-walk guard;
   on device, reordering two pages keeps reading progress.
+- Built as D9-D12 (`docs/DECISIONS.md`): `relocate.lua` moves books per file
+  before anything is built (temporary name for cycles, never overwrites,
+  defers the book open in the reader); a parent's record carries a signature
+  of its references and is rebuilt when it changes; orphans are checked once
+  per run. Specs: `spec/relocate_spec.lua`, `sync_renames` and `sync_orphans`
+  in `spec/main_spec.lua`.
+- Notes for later phases:
+  - Phase 6 must keep `meta.excluded` paths and the selection's `excluded`
+    ids flowing into `run.trees`: that is what keeps excluded subtrees out of
+    the orphan report. An excluded subtree whose ancestor is renamed is still
+    reported (D12, known limit).
+  - The first sync after upgrading rebuilds every tree parent once (no stored
+    signature yet).
 
 ### Phase 6: Exclude subpages
 - In the picker, a ticked page opens its children with toggles (one

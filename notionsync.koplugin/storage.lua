@@ -197,7 +197,13 @@ end
 -- differently reads as changed, costing one re-download.
 --
 -- `dir` is relative to save_dir, as for getOutputPath.
-function NotionStorage:shouldSync(page_id, last_edited, filename, dir)
+--
+-- `refs` (page trees only) is PageTree.signature of the page's "-> child"
+-- references. A child renamed, reordered, moved in or deleted changes what
+-- the parent must say about it without changing the parent's own timestamp
+-- (notion-api-facts.md), so a differing signature rebuilds the parent:
+-- reason "relinked".
+function NotionStorage:shouldSync(page_id, last_edited, filename, dir, refs)
     local record = self.pages[page_id]
     if not record then return true, "new" end
 
@@ -224,6 +230,10 @@ function NotionStorage:shouldSync(page_id, last_edited, filename, dir)
     if record.last_edited ~= last_edited then
         return true, "edited"
     end
+    -- A parent recorded before Phase 5 has no signature and is rebuilt once.
+    if record.refs ~= refs then
+        return true, "relinked"
+    end
     return false, "unchanged"
 end
 
@@ -231,14 +241,32 @@ end
 -- (a move does not change its last_edited_time). Records written before page
 -- trees hold a bare filename. `root` is the id of the page tree that owns the
 -- page, nil for a directly selected database; it scopes the orphan check to
--- one tree.
-function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root)
+-- one tree. `refs` is the signature shouldSync compares.
+function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root, refs)
     self.pages[page_id] = {
         last_edited = last_edited,
         path = self:relativePath(filename, dir),
         root = root,
+        refs = refs,
         synced_at = os.time(),
     }
+    self.state_dirty = true
+end
+
+-- Points a record at the path its book was moved to (relocate.lua). The rest
+-- of the record stands: a move changes neither content nor timestamp.
+function NotionStorage:updatePath(page_id, path)
+    local record = self.pages[page_id]
+    if not record then return end
+    record.path = path
+    self.state_dirty = true
+end
+
+-- Drops a record whose book is gone from both Notion and the device. Only the
+-- record: nothing on the device is ever deleted (D6).
+function NotionStorage:forget(page_id)
+    if self.pages[page_id] == nil then return end
+    self.pages[page_id] = nil
     self.state_dirty = true
 end
 
@@ -368,6 +396,11 @@ function NotionStorage:relativePath(filename, dir)
     local relative = self:relativeDirectory(dir)
     if relative == "" then return filename end
     return relative .. "/" .. filename
+end
+
+-- Absolute path of a record's `path`, which is relative to save_dir.
+function NotionStorage:absolutePath(relative)
+    return ffiUtil.joinPath(self.sync_dir, relative)
 end
 
 -- Single-name convenience. Prefer resolveFilenames when a whole database is in

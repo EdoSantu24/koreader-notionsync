@@ -620,6 +620,28 @@ describe("pagetree_references", function()
     end)
 end)
 
+-- Phase 5: stored in a parent's sync record, so it must not depend on pairs()
+-- order, and it must change whenever a child's on-device name does.
+describe("pagetree_signature", function()
+    it("is_independent_of_table_order", function()
+        local a = PageTree.signature({ x = "01_X.epub", y = "02_Y/" })
+        local b = PageTree.signature({ y = "02_Y/", x = "01_X.epub" })
+        assert_eq(a, b)
+        assert_eq(a, "x=01_X.epub\ny=02_Y/")
+    end)
+
+    it("changes_when_a_child_is_renumbered", function()
+        local before = PageTree.signature({ x = "01_X.epub", y = "02_Y.epub" })
+        local after = PageTree.signature({ x = "02_X.epub", y = "01_Y.epub" })
+        assert_true(before ~= after)
+    end)
+
+    it("is_nil_without_references", function()
+        assert_eq(PageTree.signature(nil), nil)
+        assert_eq(PageTree.signature({}), nil)
+    end)
+end)
+
 describe("pagetree_root_id", function()
     -- Sync records are keyed by id, so the root must carry Notion's form of it,
     -- not whatever the selection said.

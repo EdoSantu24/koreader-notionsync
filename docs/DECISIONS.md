@@ -33,3 +33,47 @@ Context: sync Notion page trees, not only databases. Full design in
 - **D8. A page reachable twice in one run is synced once; first claim wins and
   the duplicate is reported.** Rejected: sync both (state is keyed by page id
   with one path; the record would flip between paths every run).
+
+---
+
+## 2026-12-09: Renames, moves and orphans (Phase 5, D9-D12)
+
+Context: D2's cost (a reorder renames files) paid before release. Detail in
+`docs/PLAN.md` Phase 5 and `notionsync.koplugin/relocate.lua`.
+
+- **D9. Rename handling covers rows of directly selected databases too; the
+  orphan report is tree-only.** Chosen by the maintainer. A renamed row used to
+  leave its old book and `.sdr` behind; the same `syncDatabase` code now moves
+  it. D7 is untouched: the paths produced are the same, the old book is carried
+  to them instead of abandoned.
+  Rejected: tree-only (leaves the same bug in databases); a database orphan
+  report (records written before Phase 1 hold a bare filename and cannot be
+  attributed to a database).
+  Reversal trigger: a reason to report deleted rows of selected databases.
+- **D10. Books move one file at a time, before anything is built; a cycle goes
+  through a hidden temporary name; nothing is ever overwritten.** Each move is
+  the file manager's sequence: rename, `DocSettings.updateLocation`, then
+  `ReadHistory` / `ReadCollection:updateItem` by realpath. Folders a move
+  empties are removed (`lfs.rmdir`, empty only), and a folder shortcut follows
+  by exact match. A book open in the reader, or whose destination holds a file
+  that is not moving, is not moved and not built that sync.
+  Rejected: renaming whole folders (a folder's contents change in the same
+  sync; the file manager's own folder move does not carry `dir`-location
+  sidecars); `FileManagerShortcuts:updateItemsByPath` (treats the path as a Lua
+  pattern, so `-` in a title breaks it).
+  Reversal trigger: per-file moves prove too slow for a large tree.
+- **D11. A page's sync record stores a signature of its `-> child`
+  references; a change rebuilds it ("relinked").** Covers renamed, reordered,
+  added, moved-in and deleted children, none of which moves the parent's
+  timestamp. Records from before Phase 5 have none, so each parent is rebuilt
+  once on upgrade.
+  Rejected: rebuild only when a child moved (misses deletions and moves in);
+  rebuild every parent every sync (wasteful).
+- **D12. Orphans are found once per run, after every source, only for trees
+  whose walk and every database query inside were complete.** Excluded
+  subtrees match by id and by `meta.excluded` path prefix. A record whose book
+  is already gone from the device is forgotten instead of reported.
+  Rejected: per-tree checks during the run (a page moved to a later tree would
+  be reported as deleted first).
+  Known limit: an excluded subtree is not walked, so if an ancestor of it is
+  renamed its old records no longer match the new prefix and are reported.

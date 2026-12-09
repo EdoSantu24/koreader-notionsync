@@ -75,7 +75,12 @@ end
 -- Note `err` can be nil even on failure, so callers must not assume a message.
 function util.makePath(path)
     M.made_paths[#M.made_paths + 1] = path
-    M.fake_fs[path] = "directory"
+    -- Recursive, like the real one: every missing parent is created too.
+    local current = path
+    while current and current ~= "" and not M.fake_fs[current] do
+        M.fake_fs[current] = "directory"
+        current = current:match("^(.*)/[^/]*$")
+    end
     return true
 end
 
@@ -149,6 +154,17 @@ function lfs.mkdir(path)
     return true
 end
 
+-- Like LuaFileSystem's: removes only an empty directory, else nil plus a message.
+function lfs.rmdir(path)
+    if M.fake_fs[path] ~= "directory" then return nil, "No such file or directory" end
+    local prefix = path .. "/"
+    for p in pairs(M.fake_fs) do
+        if p:sub(1, #prefix) == prefix then return nil, "Directory not empty" end
+    end
+    M.fake_fs[path] = nil
+    return true
+end
+
 function lfs.dir(path)
     local entries, i = { ".", ".." }, 0
     for p, mode in pairs(M.fake_fs) do
@@ -184,7 +200,145 @@ function ffiutil.template(str, ...)
     end))
 end
 
+-- The real one resolves symlinks and returns nil for a path that does not
+-- exist. Nothing here is a symlink, so an existing path is its own realpath.
+function ffiutil.realpath(path)
+    if lfs.attributes(path, "mode") then return path end
+    return nil
+end
+
 M.ffiutil = ffiutil
+
+--------------------------------------------------------------------------------
+-- Fake filesystem moves, and KOReader's per-book metadata
+--------------------------------------------------------------------------------
+--
+-- Enough of the v2026.07.1 behaviour for relocate.lua to be tested against it,
+-- and deliberately no more forgiving than the real modules (read at the tag,
+-- see docs/notion-api-facts.md section E).
+
+local function parent_of(path) return path:match("^(.*)/[^/]*$") end
+
+-- A fake file, with every parent directory, as KOReader would find it.
+function M.fake_file(path)
+    M.fake_fs[path] = "file"
+    local dir = parent_of(path)
+    while dir and dir ~= "" and not M.fake_fs[dir] do
+        M.fake_fs[dir] = "directory"
+        dir = parent_of(dir)
+    end
+end
+
+-- os.rename over the fake filesystem. Like rename(2): fails if the source is
+-- missing or the destination's directory does not exist, and silently
+-- REPLACES an existing destination file -- the reason relocate.lua checks
+-- first. Moves a directory's contents with it.
+function M.fake_rename(from, to)
+    if not M.fake_fs[from] then return nil, from .. ": No such file or directory" end
+    local dir = parent_of(to)
+    if dir and dir ~= "" and M.fake_fs[dir] ~= "directory" then
+        return nil, to .. ": No such file or directory"
+    end
+    local moved = {}
+    for p, mode in pairs(M.fake_fs) do
+        if p == from or p:sub(1, #from + 1) == from .. "/" then moved[p] = mode end
+    end
+    for p, mode in pairs(moved) do
+        M.fake_fs[p] = nil
+        M.fake_fs[to .. p:sub(#from + 1)] = mode
+    end
+    return true
+end
+
+-- The "doc" sidecar location: /a/b.epub -> /a/b.sdr/metadata.epub.lua
+function M.sidecar(doc_path)
+    local stem = doc_path:match("(.*)%.") or doc_path
+    local suffix = doc_path:match("%.([^./]+)$") or "_"
+    return stem .. ".sdr", stem .. ".sdr/metadata." .. suffix .. ".lua"
+end
+
+-- DocSettings.updateLocation is a DOT function (no self). Called with a colon
+-- it would receive the module as doc_path, which the real one would also
+-- choke on, so this refuses it outright. Does nothing without a sidecar, as
+-- the real one returns early; otherwise moves it and purges the old one.
+local DocSettings = { calls = {} }
+function DocSettings.updateLocation(doc_path, new_doc_path, copy)
+    assert(type(doc_path) == "string", "DocSettings.updateLocation is dot-called")
+    DocSettings.calls[#DocSettings.calls + 1] = { doc_path, new_doc_path, copy }
+    local old_dir, old_file = M.sidecar(doc_path)
+    if M.fake_fs[old_file] ~= "file" or not new_doc_path then return end
+    local new_dir, new_file = M.sidecar(new_doc_path)
+    M.fake_fs[new_dir] = "directory"
+    M.fake_fs[new_file] = "file"
+    if not copy then
+        M.fake_fs[old_file] = nil
+        lfs.rmdir(old_dir)
+    end
+end
+
+-- Singleton, keyed by realpath like the real one (addItem realpaths). An
+-- unknown file is ignored.
+local ReadHistory = { hist = {} }
+function ReadHistory:updateItem(file, new_filepath)
+    for _, item in ipairs(self.hist) do
+        if item.file == file then
+            item.file = new_filepath
+            item.text = new_filepath:gsub(".*/", "")
+            return
+        end
+    end
+end
+
+-- Keyed by realpath. Like the real buildEntry, the new path must exist as a
+-- file, or indexing the nil entry throws -- the file manager only ever calls
+-- this after the move, and so must the plugin.
+local ReadCollection = { coll = { favorites = {} } }
+function ReadCollection:updateItem(file, new_filepath)
+    file = ffiutil.realpath(file) or file
+    for _, coll in pairs(self.coll) do
+        if coll[file] then
+            local real = ffiutil.realpath(new_filepath)
+            local entry = real and lfs.attributes(real, "mode") == "file"
+                and { file = real, text = real:gsub(".*/", "") } or nil
+            coll[entry.file] = entry
+            coll[file] = nil
+        end
+    end
+end
+
+M.DocSettings = DocSettings
+M.ReadHistory = ReadHistory
+M.ReadCollection = ReadCollection
+
+-- KOReader's global settings, with LuaSettings:readSetting's real semantics: a
+-- default is stored on first read, so the caller and the settings share it.
+local reader_settings = { data = {} }
+function reader_settings:readSetting(key, default)
+    if not default then return self.data[key] end
+    if self.data[key] == nil then self.data[key] = default end
+    return self.data[key]
+end
+function reader_settings:saveSetting(key, value) self.data[key] = value end
+_G.G_reader_settings = reader_settings
+M.reader_settings = reader_settings
+
+-- Fresh filesystem and metadata, with os.rename pointed at the fake.
+-- Returns a function that restores os.rename.
+function M.reset_books()
+    M.fake_fs = {}
+    M.made_paths = {}
+    DocSettings.calls = {}
+    ReadHistory.hist = {}
+    ReadCollection.coll = { favorites = {} }
+    reader_settings.data = {}
+    -- relocate.lua calls os.rename directly, as it must on the device, so the
+    -- fake has to stand in for the global itself. 122 ("read-only field") is
+    -- wrong here, not merely inconvenient: the field is swapped on purpose and
+    -- the returned function puts the real one back.
+    local real_rename = os.rename
+    os.rename = M.fake_rename -- luacheck: ignore 122
+    return function() os.rename = real_rename end -- luacheck: ignore 122
+end
 
 --------------------------------------------------------------------------------
 -- ffi/archiver: a recording fake Writer, so EPUB assembly is assertable
@@ -516,6 +670,9 @@ package.preload["util"] = function() return util end
 package.preload["libs/libkoreader-lfs"] = function() return lfs end
 package.preload["ffi/util"] = function() return ffiutil end
 package.preload["ffi/archiver"] = function() return Archiver end
+package.preload["docsettings"] = function() return DocSettings end
+package.preload["readhistory"] = function() return ReadHistory end
+package.preload["readcollection"] = function() return ReadCollection end
 package.preload["gettext"] = function()
     return function(s) return s end
 end
@@ -659,7 +816,8 @@ M.PLUGIN_DIR = PLUGIN_DIR
 
 -- Every non-vendored plugin module, for the syntax check.
 M.PLUGIN_MODULES = {
-    "_meta", "api", "blocktree", "epub", "imagemanager", "main", "pagetree", "storage", "xhtml",
+    "_meta", "api", "blocktree", "epub", "imagemanager", "main", "pagetree", "relocate",
+    "storage", "xhtml",
 }
 
 _G.helper = M
