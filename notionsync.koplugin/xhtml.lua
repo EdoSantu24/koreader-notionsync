@@ -127,9 +127,14 @@ th { font-weight: bold; background: #eee; }
 -- Accumulates everything the caller needs to report afterwards. `unsupported`
 -- and `missing_images` are what turn "content silently vanished" into a number
 -- the sync summary can show.
-function X.newContext(image_map)
+--
+-- `references` maps a child_page / child_database block id to the child's
+-- on-device name relative to this page's folder ("02_Foundation/"). Only a
+-- page-tree page has them; see page_reference.
+function X.newContext(image_map, references)
     return {
         image_map = image_map or {},
+        references = references or {},
         unsupported = {},   -- block type -> count
         unsupported_total = 0,
         missing_images = 0,
@@ -519,7 +524,17 @@ H.synced_block = passthrough_container(nil)
 
 -- A child page is a whole other Notion page. Recursing would multiply the
 -- request count without bound, so it is referenced rather than inlined.
+--
+-- In a synced page tree the child is on the device as well, so the reference
+-- names it as the file browser shows it ("-> 02_Foundation/"). Everywhere else
+-- it stays a placeholder: database rows' subpages are not synced (D5), and a
+-- child the walk left out (excluded, capped, failed) is not on the device
+-- either. Pointing at a file that is not there would be a lie.
 local function page_reference(block, ctx)
+    local target = ctx.references[block.id]
+    if type(target) == "string" and target ~= "" then
+        return "<p>" .. X.escapeText("-> " .. target) .. "</p>\n"
+    end
     local payload = block[block.type]
     local title = type(payload) == "table" and payload.title or nil
     if type(title) ~= "string" or title == "" then title = "untitled" end
@@ -725,10 +740,10 @@ end
 -- Document
 --------------------------------------------------------------------------------
 
--- opts = { title, blocks, image_map }
+-- opts = { title, blocks, image_map, references }  (references: see newContext)
 -- Returns xhtml, ctx  (ctx.toc drives the NCX; ctx counters drive the report)
 function X.renderPage(opts)
-    local ctx = X.newContext(opts.image_map)
+    local ctx = X.newContext(opts.image_map, opts.references)
     local title = opts.title or "Untitled"
     local body = renderBlocks(opts.blocks or {}, ctx, 0)
 

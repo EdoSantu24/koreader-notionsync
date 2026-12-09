@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-2 done, Phase 3 next.** D1-D8 accepted 2026-12-08 and
+Status: **Phases 0-3 done. Phase 4 next.** D1-D8 accepted 2026-12-08 and
 recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
@@ -164,7 +164,7 @@ Evidence and method in `docs/notion-api-facts.md`.
     renaming a long ancestor can also rename shortened descendants; Phase 5
     sees that as part of the same move.
 
-### Phase 3: Sync loop runs page trees
+### Phase 3: Sync loop runs page trees -- DONE 2026-12-09
 - `runSyncLoop` iterates sources (databases, then trees). Page nodes reuse
   `syncOnePage`; database nodes reuse the database body. D8 dedupe.
 - `xhtml` renders `child_page` / `child_database` as a reference to the
@@ -172,6 +172,22 @@ Evidence and method in `docs/notion-api-facts.md`.
 - Progress text generalised (`Source 2/3`), still exactly three lines.
 - *Done when:* specs pass; on device, the KB syncs to the layout in section 2
   and `crash.log` is clean.
+- Verified on the Kindle Colorsoft (KB selected by hand-editing
+  `selected_pages` over MTP): walk 18 nodes in 15 requests, no caps; 61 KB
+  books in the section 2 layout under `Nordic_Solar_IT_OT_Knowledge_Base/`
+  (the title has "IT/OT"); the root and Foundation books list their children
+  as `-> ...` references and rows keep placeholders; 61 records carry the
+  canonical root id, the 34 database records none; `crash.log` has no errors.
+- Notes for later phases:
+  - A tree's root folder that matches a folder already used in the run
+    (database or tree, case-insensitive) is skipped and reported. A tree
+    reached entirely by earlier sources is a D8 duplicate, not a clash.
+  - Records carry Notion's form of the root id (from `getPage`), not the
+    setting's, so the Phase 4 picker may store ids in any form.
+  - A parent's `-> child` lines are written when the parent is built. A child
+    renamed or reordered in Notion does not change the parent's timestamp
+    (Phase 0B), so the parent's references go stale until it is rebuilt.
+    Phase 5 must rebuild a parent whose children's names changed.
 
 ### Phase 4: Picker selects pages
 - "Select pages" menu entry, `selected_pages` setting, root filter from Phase 0C.

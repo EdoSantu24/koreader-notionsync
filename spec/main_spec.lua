@@ -21,6 +21,7 @@ local function fake_stats(over)
         new = 0, updated = 0, unchanged = 0, failed = 0, truncated = 0, partial = 0,
         page_limited = 0,
         failed_titles = {}, unsupported = {}, cancelled = false,
+        tree_limited = {}, duplicates = {}, clashes = {}, excluded = 0,
     }
     for k, v in pairs(over or {}) do s[k] = v end
     return s
@@ -148,7 +149,8 @@ describe("progressText", function()
 
     it("includes_the_counters", function()
         local text = Sync:progressText(2, 5, 7, 9, "Title", "detail")
-        assert_contains(text, "2/5")
+        -- A source is a database or a page tree, so the label names neither.
+        assert_contains(text, "Source 2/5")
         assert_contains(text, "7/9")
         assert_contains(text, "Title")
         assert_contains(text, "detail")
@@ -467,5 +469,575 @@ describe("retry_abort_hook", function()
         assert_true(api.should_abort())
         assert_false(s.sync_alive, "the cancellation must latch")
         h.Trapper.cancel_after = nil
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- sources: selected databases, then selected page trees (PLAN.md Phase 3)
+--------------------------------------------------------------------------------
+--
+-- Driven through runSync with a fake workspace, a real in-memory storage and the
+-- real page-tree walker, so the paths asserted are the ones the device would
+-- get. syncOnePage is replaced by a recorder: what it is handed (dir, filename,
+-- root, references) is the contract under test, and building EPUBs is not.
+
+local Storage = h.load_plugin("storage")
+local NotionAPI = h.load_plugin("api")
+
+local EDITED = "2026-01-01T00:00:00.000Z"
+
+local function title_props(title)
+    return { Name = { type = "title", title = { { plain_text = title } } } }
+end
+
+local function page_block(id, title, has_children)
+    return { id = id, type = "child_page", child_page = { title = title },
+        last_edited_time = EDITED, has_children = has_children }
+end
+
+local function db_block(id, title)
+    return { id = id, type = "child_database", child_database = { title = title },
+        last_edited_time = EDITED, has_children = false }
+end
+
+-- world = {
+--   databases = { [id] = { { id, title }, ... } }   rows, for getAllPages
+--   pages     = { [id] = title }                     roots, for GET /v1/pages
+--   children  = { [id] = { block, ... } }            child_page / child_database
+--   fail_children = { [id] = reason },
+--   on_get_page = function() end,                    hook, runs before answering
+-- }
+local function world_api(world)
+    return {
+        resetRetryBudget = function() end,
+        getPageTitle = NotionAPI.getPageTitle,
+        getAllPages = function(_, db_id)
+            local rows = (world.databases or {})[db_id]
+            if not rows then return false, "object_not_found" end
+            local out = {}
+            for i, row in ipairs(rows) do
+                out[i] = { id = row[1], last_edited_time = EDITED, properties = title_props(row[2]) }
+            end
+            return true, out, false
+        end,
+        getPage = function(_, id)
+            if world.on_get_page then world.on_get_page() end
+            local title = (world.pages or {})[id]
+            if not title then return false, "object_not_found" end
+            -- Notion answers with its own (dashed, lower-case) form of the id.
+            local canonical = (world.canonical or {})[id] or id
+            return true, { id = canonical, last_edited_time = EDITED, properties = title_props(title) }
+        end,
+        getBlockChildren = function(_, id)
+            world.listings = (world.listings or 0) + 1
+            local reason = (world.fail_children or {})[id]
+            if reason then return false, reason end
+            return true, { results = (world.children or {})[id] or {}, has_more = false }
+        end,
+    }
+end
+
+-- The knowledge-base shape from PLAN.md section 2, small.
+local function kb_world()
+    return {
+        pages = { kb = "KB" },
+        children = {
+            kb = {
+                page_block("p1", "Start here", false),
+                page_block("p2", "Foundation", true),
+                db_block("db1", "Concepts"),
+            },
+            p2 = { page_block("p3", "Child", false) },
+        },
+        databases = { db1 = { { "r1", "Row one" } } },
+    }
+end
+
+-- Returns the syncOnePage contexts in call order, a map of them by page id, the
+-- run's stats and the report text.
+local function sync(world, selection, opts)
+    h.Trapper.resetRecorder()
+    h.shown = {}
+    local calls, by_id, stats = {}, {}, nil
+    local s = setmetatable({
+        api = world_api(world),
+        storage = Storage:new("/tmp/notion_sync"),
+        selected_databases = selection.databases or {},
+        selected_pages = selection.pages or {},
+        max_pages_per_database = 200,
+        syncOnePage = function(_, ctx)
+            calls[#calls + 1] = ctx
+            by_id[ctx.page.id] = ctx
+        end,
+        showSyncReport = function(self, st, images)
+            stats = st
+            Sync.showSyncReport(self, st, images)
+        end,
+    }, { __index = Sync })
+    world.syncer = s
+    s:runSync(opts or {})
+    return calls, by_id, stats, h.shown[#h.shown].text
+end
+
+local function count(list, value)
+    local n = 0
+    for _, v in ipairs(list) do if v == value then n = n + 1 end end
+    return n
+end
+
+describe("sync_sources", function()
+    it("syncs_selected_databases_before_page_trees", function()
+        local world = kb_world()
+        world.databases.dbA = { { "a1", "Alpha" } }
+        local calls = sync(world, {
+            pages = { { id = "kb", name = "KB" } },
+            databases = { { id = "dbA", name = "A" } },
+        })
+        assert_eq(calls[1].page.id, "a1")
+        assert_eq(calls[2].page.id, "kb")
+    end)
+
+    it("counts_databases_and_trees_as_sources", function()
+        local world = kb_world()
+        world.databases.dbA = { { "a1", "Alpha" } }
+        sync(world, {
+            pages = { { id = "kb", name = "KB" } },
+            databases = { { id = "dbA", name = "A" } },
+        })
+        local seen = {}
+        for _, info in ipairs(h.Trapper.infos) do seen[#seen + 1] = info.text end
+        assert_contains(table.concat(seen, "\n"), "Source 2/2")
+    end)
+
+    -- D7: nothing about a directly selected database changes.
+    it("keeps_directly_selected_database_paths", function()
+        local world = { databases = { dbA = { { "a1", "Alpha" } } } }
+        local _, by_id = sync(world, { databases = { { id = "dbA", name = "Reading List" } } })
+        assert_eq(by_id.a1.dir, "Reading_List")
+        assert_eq(by_id.a1.filename, "Alpha.epub")
+        assert_eq(by_id.a1.root, nil)
+        assert_eq(by_id.a1.author, "Reading List")
+    end)
+
+    it("places_tree_pages_at_their_paths", function()
+        local _, by_id = sync(kb_world(), { pages = { { id = "kb", name = "KB" } } })
+        local expected = {
+            kb = { "KB", "00_KB.epub" },
+            p1 = { "KB", "01_Start_here.epub" },
+            p2 = { "KB/02_Foundation", "00_Foundation.epub" },
+            p3 = { "KB/02_Foundation", "01_Child.epub" },
+        }
+        for id, want in pairs(expected) do
+            assert_true(by_id[id] ~= nil, id .. " was not synced")
+            assert_eq(by_id[id].dir, want[1], id .. " dir")
+            assert_eq(by_id[id].filename, want[2], id .. " filename")
+            assert_eq(by_id[id].root, "kb", id .. " root")
+            assert_eq(by_id[id].page.last_edited_time, EDITED, id .. " timestamp")
+        end
+    end)
+
+    -- A database node goes through the database body, rooted at its folder,
+    -- with rows named exactly as a directly selected database's are (D7).
+    it("syncs_a_tree_database_into_its_folder", function()
+        local _, by_id = sync(kb_world(), { pages = { { id = "kb", name = "KB" } } })
+        assert_eq(by_id.r1.dir, "KB/03_Concepts")
+        assert_eq(by_id.r1.filename, "Row_one.epub")
+        assert_eq(by_id.r1.root, "kb")
+        assert_eq(by_id.r1.author, "Concepts")
+    end)
+
+    it("hands_tree_pages_references_to_their_children", function()
+        local _, by_id = sync(kb_world(), { pages = { { id = "kb", name = "KB" } } })
+        assert_eq(by_id.kb.references.p1, "01_Start_here.epub")
+        assert_eq(by_id.kb.references.p2, "02_Foundation/")
+        assert_eq(by_id.kb.references.db1, "03_Concepts/")
+        assert_eq(by_id.p2.references.p3, "01_Child.epub")
+    end)
+
+    -- D5: a row's subpages are not synced, so a row must keep placeholders.
+    it("gives_database_rows_no_references", function()
+        local _, by_id = sync(kb_world(), { pages = { { id = "kb", name = "KB" } } })
+        assert_eq(by_id.r1.references, nil)
+    end)
+
+    it("tolerates_a_hand_edited_selection_without_an_id", function()
+        local calls = sync(kb_world(), { pages = { { name = "broken" }, { id = "kb" } } })
+        assert_eq(calls[1].page.id, "kb")
+    end)
+
+    it("debug_sync_takes_one_source_and_one_page", function()
+        local world = kb_world()
+        world.databases.dbA = { { "a1", "Alpha" }, { "a2", "Beta" } }
+        local calls = sync(world, {
+            pages = { { id = "kb", name = "KB" } },
+            databases = { { id = "dbA", name = "A" } },
+        }, { max_sources = 1, max_pages = 1 })
+        assert_eq(#calls, 1)
+        assert_eq(calls[1].page.id, "a1")
+    end)
+end)
+
+describe("sync_dedupe", function()
+    -- D8: the directly selected database claims its rows first and keeps its
+    -- own folder (D7); the tree's copy is skipped and reported.
+    it("syncs_a_database_in_a_tree_and_selected_directly_once", function()
+        local calls, by_id, stats, text = sync(kb_world(), {
+            databases = { { id = "db1", name = "Concepts" } },
+            pages = { { id = "kb", name = "KB" } },
+        })
+        local rows = 0
+        for _, ctx in ipairs(calls) do if ctx.page.id == "r1" then rows = rows + 1 end end
+        assert_eq(rows, 1)
+        assert_eq(by_id.r1.dir, "Concepts")
+        assert_eq(count(stats.duplicates, "Concepts"), 1)
+        assert_contains(text, "Reached twice, synced once: Concepts")
+    end)
+
+    -- The skipped copy is not on the device, so the parent must not point at it.
+    it("drops_the_reference_to_a_skipped_duplicate", function()
+        local _, by_id = sync(kb_world(), {
+            databases = { { id = "db1", name = "Concepts" } },
+            pages = { { id = "kb", name = "KB" } },
+        })
+        assert_eq(by_id.kb.references.db1, nil)
+        assert_eq(by_id.kb.references.p1, "01_Start_here.epub")
+    end)
+
+    -- A second tree rooted inside the first. Its id is written with dashes and
+    -- capitals, as a pasted link might be: ids are compared normalised.
+    it("syncs_a_page_in_two_trees_once", function()
+        local world = kb_world()
+        world.pages["P-2"] = "Foundation"
+        world.children["P-2"] = world.children.p2
+        local calls, _, stats = sync(world, {
+            pages = { { id = "kb", name = "KB" }, { id = "P-2", name = "Foundation" } },
+        })
+        local p3 = 0
+        for _, ctx in ipairs(calls) do
+            if ctx.page.id == "p3" then
+                p3 = p3 + 1
+                assert_eq(ctx.dir, "KB/02_Foundation", "first claim wins")
+            end
+        end
+        assert_eq(p3, 1)
+        assert_eq(count(stats.duplicates, "Foundation"), 1)
+        assert_eq(count(stats.duplicates, "Child"), 1)
+        assert_eq(stats.failed, 0, "a duplicate is reported, not a failure")
+    end)
+end)
+
+describe("sync_root_folder_clash", function()
+    -- The root is unprefixed at the top of save_dir, as a database folder is.
+    -- FAT32 ignores case, so "kb" and "KB" are one folder.
+    it("does_not_sync_a_tree_into_a_database_folder", function()
+        local world = kb_world()
+        world.databases.dbK = { { "k1", "Kay" } }
+        local calls, _, stats, text = sync(world, {
+            databases = { { id = "dbK", name = "kb" } },
+            pages = { { id = "kb", name = "KB" } },
+        })
+        for _, ctx in ipairs(calls) do
+            assert_true(ctx.root == nil, "no tree page may be synced: " .. ctx.page.id)
+        end
+        assert_eq(#stats.clashes, 1)
+        assert_eq(stats.clashes[1].holder, "kb")
+        assert_eq(stats.failed, 1)
+        assert_contains(text, "Not synced: KB (folder KB is already used by kb)")
+        assert_eq(h.shown[#h.shown].timeout, nil, "a tree left out must stay on screen")
+    end)
+
+    it("does_not_sync_two_trees_into_one_folder", function()
+        local world = kb_world()
+        world.pages.kb2 = "KB"
+        local calls, _, stats = sync(world, {
+            pages = { { id = "kb", name = "KB" }, { id = "kb2", name = "KB again" } },
+        })
+        for _, ctx in ipairs(calls) do assert_eq(ctx.root, "kb") end
+        assert_eq(stats.clashes[1].name, "KB again")
+    end)
+end)
+
+describe("sync_walk_reporting", function()
+    it("reports_a_tree_whose_root_is_unavailable", function()
+        local calls, _, stats, text = sync(kb_world(), { pages = { { id = "gone", name = "Gone" } } })
+        assert_eq(#calls, 0)
+        assert_eq(stats.failed, 1)
+        assert_contains(text, "Failed: Gone")
+    end)
+
+    it("reports_a_failed_subtree_and_syncs_the_rest", function()
+        local world = kb_world()
+        world.fail_children = { p2 = "HTTP 500" }
+        local _, by_id, stats, text = sync(world, { pages = { { id = "kb", name = "KB" } } })
+        assert_eq(by_id.p2, nil)
+        assert_eq(by_id.p3, nil)
+        assert_true(by_id.p1 ~= nil, "the rest of the tree still syncs")
+        assert_eq(stats.failed, 1)
+        assert_contains(text, "Failed: Foundation")
+    end)
+
+    it("reports_caps_hit_by_the_walk", function()
+        -- Deeper than PageTree.DEFAULT_MAX_DEPTH (4).
+        local world = { pages = { kb = "KB" }, children = {} }
+        local parent = "kb"
+        for depth = 1, 6 do
+            local id = "c" .. depth
+            world.children[parent] = { page_block(id, "Level " .. depth, true) }
+            parent = id
+        end
+        local _, _, stats, text = sync(world, { pages = { { id = "kb", name = "KB" } } })
+        assert_eq(#stats.tree_limited, 1)
+        assert_contains(text, "Page tree incomplete: KB (depth limit)")
+    end)
+
+    it("reports_excluded_subpages_and_skips_them", function()
+        local _, by_id, stats, text = sync(kb_world(), {
+            pages = { { id = "kb", name = "KB", excluded = { p1 = true } } },
+        })
+        assert_eq(by_id.p1, nil)
+        assert_eq(by_id.kb.references.p1, nil, "an excluded page is not on the device")
+        assert_eq(stats.excluded, 1)
+        assert_contains(text, "1 subpage(s) excluded")
+    end)
+
+    -- The walk's abort hook goes through tick, so a dismiss arriving while the
+    -- walk is running is seen between two of its requests.
+    it("stops_the_walk_when_the_user_dismisses", function()
+        local world = kb_world()
+        world.on_get_page = function()
+            world.syncer.last_tick = nil -- let the next tick through the throttle
+            h.Trapper.cancel_after = #h.Trapper.infos + 1
+        end
+        local calls, _, stats = sync(world, { pages = { { id = "kb", name = "KB" } } })
+        h.Trapper.cancel_after = nil
+        assert_eq(world.listings, nil, "no listing may start after the dismiss")
+        assert_eq(#calls, 0)
+        assert_true(stats.cancelled)
+    end)
+end)
+
+describe("sync_entry_with_pages", function()
+    it("starts_with_only_page_trees_selected", function()
+        h.shown = {}
+        local ran = false
+        local s = setmetatable({
+            selected_databases = {},
+            selected_pages = { { id = "kb", name = "KB" } },
+            runSync = function() ran = true end,
+        }, { __index = Sync })
+        s:syncNow()
+        assert_true(ran)
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- review fixes (PR #17): cancellation during a retry wait, duplicate trees
+--------------------------------------------------------------------------------
+
+-- A dismiss during an api.lua retry wait makes the waiting request fail rather
+-- than abort. That must read as the user cancelling, not as a failure.
+describe("sync_cancel_during_retry_wait", function()
+    it("reports_a_cut_short_walk_as_cancelled", function()
+        local world = kb_world()
+        world.on_get_page = function() world.syncer.sync_alive = false end
+        world.pages = {} -- the waiting request then fails
+        local _, _, stats, text = sync(world, { pages = { { id = "kb", name = "KB" } } })
+        assert_true(stats.cancelled)
+        assert_eq(stats.failed, 0)
+        assert_not_contains(text, "Failed")
+    end)
+
+    it("reports_a_cut_short_database_query_as_cancelled", function()
+        local world = { databases = {} }
+        local api = world_api(world)
+        local original = api.getAllPages
+        local s
+        api.getAllPages = function(...)
+            s.sync_alive = false
+            return original(...)
+        end
+        h.Trapper.resetRecorder()
+        h.shown = {}
+        local stats
+        s = setmetatable({
+            api = api,
+            storage = Storage:new("/tmp/notion_sync"),
+            selected_databases = { { id = "gone", name = "Gone" } },
+            selected_pages = {},
+            max_pages_per_database = 200,
+            showSyncReport = function(_, st) stats = st end,
+        }, { __index = Sync })
+        s:runSync {}
+        assert_true(stats.cancelled)
+        assert_eq(stats.failed, 0)
+    end)
+end)
+
+describe("sync_duplicate_trees", function()
+    -- Same root twice, as a hand edit might list it: D8, not a folder clash.
+    it("treats_the_same_root_selected_twice_as_a_duplicate", function()
+        local world = kb_world()
+        world.pages["K-B"] = "KB"
+        world.children["K-B"] = world.children.kb
+        local calls, _, stats = sync(world, {
+            pages = { { id = "kb", name = "KB" }, { id = "K-B", name = "KB" } },
+        })
+        assert_eq(#stats.clashes, 0)
+        assert_eq(stats.failed, 0)
+        assert_eq(count(stats.duplicates, "KB"), 1)
+        local roots = 0
+        for _, ctx in ipairs(calls) do if ctx.filename == "00_KB.epub" then roots = roots + 1 end end
+        assert_eq(roots, 1)
+    end)
+
+    -- A tree wholly inside an earlier one writes nothing, so it must not take
+    -- its folder name from a later, distinct tree.
+    it("does_not_reserve_a_folder_for_a_tree_it_did_not_sync", function()
+        local world = kb_world()
+        world.pages.p2 = "Foundation"
+        world.pages.other = "Foundation"
+        world.children.other = { page_block("o1", "Other child", false) }
+        local _, by_id, stats = sync(world, {
+            pages = {
+                { id = "kb", name = "KB" },
+                { id = "p2", name = "Foundation" },
+                { id = "other", name = "Another Foundation" },
+            },
+        })
+        assert_eq(#stats.clashes, 0)
+        assert_eq(by_id.other.dir, "Foundation")
+        assert_eq(by_id.o1.root, "other")
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- syncOnePage, for real: what a tree page and a database row end up containing
+--------------------------------------------------------------------------------
+--
+-- The recorder above stops at syncOnePage's door. These drive it through
+-- blocktree, xhtml and epub (into the fake archiver) to check that what it is
+-- handed actually reaches the book and the sync record.
+
+describe("syncOnePage_output", function()
+    local tmpdir = (os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"):gsub("\\", "/")
+    local ImageManager = h.load_plugin("imagemanager")
+
+    local function para(text)
+        return { id = "para-" .. text, type = "paragraph", has_children = false,
+            paragraph = { rich_text = { { plain_text = text } } } }
+    end
+
+    local function run_page(ctx_over, storage_setup)
+        h.archives = {}
+        h.Trapper.resetRecorder()
+        local storage = Storage:new(tmpdir)
+        storage.getOutputPath = function(_, filename)
+            return tmpdir .. "/ns_phase3_" .. filename
+        end
+        if storage_setup then storage_setup(storage) end
+        local s = setmetatable({
+            api = {
+                getBlockChildren = function()
+                    return true, { has_more = false, results = {
+                        para("Intro"),
+                        page_block("p1", "Start here", false),
+                        page_block("p9", "Left out", false),
+                    } }
+                end,
+            },
+            storage = storage,
+            max_depth = 3,
+            request_budget = 40,
+            sync_alive = true,
+        }, { __index = Sync })
+        local stats = fake_stats()
+        local ctx = {
+            page = { id = "kb", last_edited_time = EDITED },
+            title = "KB",
+            filename = "00_KB.epub",
+            dir = "KB",
+            root = "kb",
+            author = "KB",
+            references = { p1 = "01_Start_here.epub" },
+            page_index = 1,
+            page_count = 1,
+        }
+        for k, v in pairs(ctx_over or {}) do
+            if v == false then ctx[k] = nil else ctx[k] = v end
+        end
+        s:guardedSyncOnePage({ index = 1, count = 1, stats = stats, opts = {},
+            image_manager = ImageManager:new() }, ctx)
+        local writer = h.archives[#h.archives]
+        local function entry(path)
+            local e = writer and writer:entry(path)
+            return e and e.content or ""
+        end
+        return stats, storage, entry("OEBPS/content.xhtml"), entry("OEBPS/content.opf")
+    end
+
+    it("a_tree_page_references_its_synced_children", function()
+        local stats, _, xhtml = run_page()
+        assert_eq(stats.new, 1, "page should build: " .. table.concat(stats.failed_titles, ","))
+        assert_contains(xhtml, "-&gt; 01_Start_here.epub")
+        assert_contains(xhtml, "sub-page: Left out")
+    end)
+
+    it("a_tree_page_is_authored_by_its_tree_and_recorded_with_its_root", function()
+        local _, storage, _, opf = run_page()
+        assert_contains(opf, "<dc:creator>KB</dc:creator>")
+        assert_eq(storage.pages.kb.root, "kb")
+        assert_eq(storage.pages.kb.path, "KB/00_KB.epub")
+    end)
+
+    it("an_adopted_record_keeps_its_root", function()
+        local stats, storage = run_page(nil, function(storage)
+            storage.pages.kb = { migrated = true }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.unchanged, 1)
+        assert_eq(storage.pages.kb.root, "kb")
+    end)
+
+    -- D5: a row's subpages are not synced, so nothing may point at them.
+    it("a_database_row_keeps_placeholders_and_has_no_root", function()
+        local _, storage, xhtml, opf = run_page {
+            references = false, root = false, author = "Concepts",
+            dir = "Concepts", filename = "KB.epub",
+        }
+        assert_contains(xhtml, "sub-page: Start here")
+        assert_not_contains(xhtml, "-&gt;")
+        assert_contains(opf, "<dc:creator>Concepts</dc:creator>")
+        assert_eq(storage.pages.kb.root, nil)
+    end)
+
+    it("a_page_that_throws_costs_one_page", function()
+        local s = setmetatable({
+            syncOnePage = function(_, ctx)
+                if ctx.title == "Bad" then error("boom") end
+                ctx.stats.new = ctx.stats.new + 1
+            end,
+        }, { __index = Sync })
+        local stats = fake_stats()
+        local run = { index = 1, count = 1, stats = stats, opts = {} }
+        s:guardedSyncOnePage(run, { title = "Bad" })
+        s:guardedSyncOnePage(run, { title = "Good" })
+        assert_eq(stats.failed, 1)
+        assert_eq(stats.failed_titles[1], "Bad")
+        assert_eq(stats.new, 1)
+    end)
+end)
+
+-- Review Q1: records of one tree carry Notion's form of the root id, however
+-- the root was typed into the selection.
+describe("sync_root_id", function()
+    it("records_the_canonical_root_id", function()
+        local world = kb_world()
+        world.pages["KB-ROOT"] = "KB"
+        world.canonical = { ["KB-ROOT"] = "kb" }
+        local _, by_id = sync(world, { pages = { { id = "KB-ROOT", name = "KB" } } })
+        assert_true(by_id.kb ~= nil, "the root page is synced under Notion's id")
+        assert_eq(by_id.kb.root, "kb")
+        assert_eq(by_id.p3.root, "kb")
+        assert_eq(by_id.r1.root, "kb")
     end)
 end)

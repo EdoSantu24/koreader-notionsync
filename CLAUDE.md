@@ -46,7 +46,7 @@ Releases: push to `main` produces a dev artifact; pushing a `v*` tag produces a 
 
 - `api.lua` — Notion REST client (`ssl.https` + `rapidjson`). Pinned to Notion-Version `2022-06-28`.
 - `blocktree.lua` — fetches a page's block tree, recursing into children. Takes `api` as a parameter rather than requiring it, which is what makes it testable with a fake and no network.
-- `pagetree.lua` — walks a root page's `child_page` / `child_database` blocks into a flat, ordered list of `{ kind, id, title, last_edited, dir, filename, parent }` with on-device paths (caps, exclusions, path-length budget). Takes `api` and `storage` as parameters. Loaded by `main.lua` but not yet called from the sync loop (`docs/PLAN.md` Phase 3).
+- `pagetree.lua` — walks a root page's `child_page` / `child_database` blocks into a flat, ordered list of `{ kind, id, title, last_edited, dir, filename, parent }` with on-device paths (caps, exclusions, path-length budget). Takes `api` and `storage` as parameters. `PageTree.references(nodes)` gives each page the on-device names of its children.
 - `xhtml.lua` — Notion block JSON → XHTML, plus `collectImageURLs`. Owns the escaping chokepoint and the stylesheet. Depends on `logger` only, which is what keeps it unit-testable off-device.
 - `epub.lua` — EPUB 2 assembly via KOReader's `ffi/archiver`: streams images, writes the package documents, verifies the archive.
 - `imagemanager.lua` — fetches image bytes into memory (`fetch(url) -> content, content_type`). Deliberately knows nothing about the filesystem.
@@ -56,7 +56,9 @@ There is no Markdown anywhere in the pipeline any more. `converter.lua` and the 
 
 ### Sync data flow
 
-For each selected database → each page: `queryDatabase` → `blocktree.fetchPage` (which fans out into many `getBlockChildren` calls) → `xhtml.collectImageURLs` → `epub.build{...}`.
+Sources run in order: the selected databases (`selected_databases`), then the selected page trees (`selected_pages`, `{ id, name, excluded }`). A database → each page: `queryDatabase` → `syncOnePage`. A tree → `PageTree.walk` first, then each node: pages go to `syncOnePage` with the walk's `dir`/`filename` and `references` to their children; database nodes go through the same `syncDatabase` body, rooted at their folder. `syncOnePage` → `blocktree.fetchPage` (which fans out into many `getBlockChildren` calls) → `xhtml.collectImageURLs` → `epub.build{...}`.
+
+D8 is enforced by `claim`: the first source to reach a page or database id in a run syncs it, later ones skip and report it (ids compared without dashes). A tree whose root folder (unprefixed, top of `save_dir`) matches a folder already used this run -- a directly selected database's, or another tree's, compared case-insensitively for FAT32 -- is not synced and is reported, so two sources never share a folder.
 
 `epub.build` drives the rest through two callbacks the caller supplies, which is what keeps `epub.lua` free of any Notion knowledge and independently testable:
 
@@ -71,15 +73,15 @@ Peak memory is one image, not a page's worth: each is fetched, written, and drop
 
 ### Sync loop
 
-`syncNow` hands off to `Trapper:wrap`, and `runSync` is then **plain nested `for` loops**. This replaced a chain of mutually recursive `UIManager:nextTick` continuations, which was not just hard to follow: it caused a real bug, because the `pcall` wrapped only the first page while every later page ran in a fresh closure outside it. The `pcall` now sits inside the page loop, so a page that throws costs one page.
+`syncNow` hands off to `Trapper:wrap`, and `runSync` is then **plain `for` loops** (sources → pages, via `syncDatabase` / `syncTree`). This replaced a chain of mutually recursive `UIManager:nextTick` continuations, which was not just hard to follow: it caused a real bug, because the `pcall` wrapped only the first page while every later page ran in a fresh closure outside it. The `pcall` now sits inside the page loop, so a page that throws costs one page.
 
 `Trapper:wrap` must be the **last** thing in its handler — it returns as soon as the coroutine first yields, so anything after it would run mid-sync.
 
-All progress and cancellation goes through `NotionSync:tick(text, force)`. It is throttled by *time* (~1s), so an unchanged page causes no repaint while a slow page still shows movement; cancellation latency is therefore bounded by the throttle interval plus the in-flight network timeout. Cancellation is checked between databases, between pages, inside `blocktree` (via `should_abort`, because one page can make dozens of requests), before each image download, and **between the slices of a retry backoff**.
+All progress and cancellation goes through `NotionSync:tick(text, force)`. It is throttled by *time* (~1s), so an unchanged page causes no repaint while a slow page still shows movement; cancellation latency is therefore bounded by the throttle interval plus the in-flight network timeout. Cancellation is checked between sources, between pages, between the page-tree walk's requests, inside `blocktree` (via `should_abort`, because one page can make dozens of requests), before each image download, and **between the slices of a retry backoff**.
 
 That last one is why `api.lua` has a `should_abort` field and a `waitFor` rather than calling `socket.sleep` directly. A single `socket.sleep(delay)` blocks KOReader's event loop for the whole delay, so nothing repaints *and* `Trapper` never sees the dismiss tap — on e-ink, indistinguishable from a hang. `waitFor` sleeps in `SLEEP_SLICE` (0.25s) chunks and consults the hook between them, returning `false` if the wait was cut short so `apiCall` abandons the retry rather than merely stopping the wait.
 
-Two things about that hook are load-bearing. `main.lua` wires it to **`tick`, not to `sync_alive` directly**, because `Trapper:info` is simultaneously the repaint and the dismiss check — a hook reading only the flag would leave the sync interruptible in principle while never noticing the interruption. And it is cleared in `runSync`'s teardown, not at the end of `runSyncLoop`: the teardown is the path that runs even when the loop throws, and a stale hook would see `sync_alive` false from the finished sync and abort the *next* request the plugin made — the database picker, with no sync running at all. `waitFor` treats a missing hook as "just sleep", which is what those non-sync paths rely on.
+Two things about that hook are load-bearing. `main.lua` wires it (and the walk's `should_abort`, through the same `abortRequested`) to **`tick`, not to `sync_alive` directly**, because `Trapper:info` is simultaneously the repaint and the dismiss check — a hook reading only the flag would leave the sync interruptible in principle while never noticing the interruption. And it is cleared in `runSync`'s teardown, not at the end of `runSyncLoop`: the teardown is the path that runs even when the loop throws, and a stale hook would see `sync_alive` false from the finished sync and abort the *next* request the plugin made — the database picker, with no sync running at all. `waitFor` treats a missing hook as "just sleep", which is what those non-sync paths rely on.
 
 **Progress text must keep a fixed shape.** `Trapper:info(text, fast_refresh)` with `fast_refresh` repaints only the *new* widget's rectangle, so a message that shrinks leaves ghost pixels on e-ink. `progressText` therefore always emits three lines with a padded, fixed-width title, and there is a test asserting the line count. Forced ticks (database boundaries) use a full refresh because the layout can change shape.
 
