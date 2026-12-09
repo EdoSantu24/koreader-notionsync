@@ -1472,6 +1472,38 @@ describe("sync_renames", function()
         assert_eq(stats.failed_titles[1], "Start here")
     end)
 
+    -- Review F6: the root folder holds databases, so it is emptied only by the
+    -- last database's batch, after the batch that moved its pages. Its
+    -- shortcut must follow all the same.
+    it("a_shortcut_follows_a_renamed_root_that_holds_databases", function()
+        local world = kb_world()
+        world.pages.kb = "Knowledge"
+        world.after_setup = function()
+            h.reader_settings.data.folder_shortcuts = { [at "KB"] = { text = "KB" } }
+        end
+        local _, _, _, _, storage = sync_books(world, KB, {
+            kb = "KB/00_KB.epub",
+            r1 = "KB/03_Concepts/Row_one.epub",
+        })
+        assert_eq(storage.pages.r1.path, "Knowledge/03_Concepts/Row_one.epub")
+        assert_false(has "KB", "old root removed")
+        local shortcuts = h.reader_settings.data.folder_shortcuts
+        assert_eq(shortcuts[at "KB"], nil)
+        assert_eq(shortcuts[at "Knowledge"].text, "KB")
+    end)
+
+    -- Review F10: the debug sync reads a slice and must not rename anything.
+    it("the_debug_sync_neither_moves_nor_builds_a_moved_page", function()
+        local world = { databases = { dbA = { { "a1", "New title" } } } }
+        local _, by_id, stats, _, storage = sync_books(world,
+            { databases = { { id = "dbA", name = "Reading List" } } },
+            { a1 = "Reading_List/Old_title.epub" }, { max_pages = 1 }, { a1 = false })
+        assert_eq(stats.moved, 0)
+        assert_eq(by_id.a1, nil)
+        assert_eq(storage.pages.a1.path, "Reading_List/Old_title.epub")
+        assert_true(has "Reading_List/Old_title.epub")
+    end)
+
     -- Legacy records hold a bare filename: not a location, so not a move.
     it("does_not_move_a_record_written_before_phase_1", function()
         local world = { databases = { dbA = { { "a1", "Alpha" } } } }

@@ -27,6 +27,8 @@ local function with_books(books, fn)
             h.fake_file(abs(rel))
             local _, sidecar = h.sidecar(abs(rel))
             h.fake_file(sidecar)
+            -- Whose highlights these are, so a test can follow them.
+            h.fake_content[sidecar] = id
         end
         fn(storage, abs)
     end)
@@ -92,21 +94,37 @@ describe("relocate_moves", function()
                 local want = item.owner == "p1" and "KB/02_Intro.epub" or "KB/01_Intro.epub"
                 assert_eq(item.file, abs(want), item.owner)
             end
-            assert_true(has(abs "KB/01_Intro.sdr/metadata.epub.lua"))
-            assert_true(has(abs "KB/02_Intro.sdr/metadata.epub.lua"))
+            -- And each book's sidecar went with it (review F7).
+            assert_eq(h.fake_content[abs "KB/02_Intro.sdr/metadata.epub.lua"], "p1")
+            assert_eq(h.fake_content[abs "KB/01_Intro.sdr/metadata.epub.lua"], "p2")
             for path in pairs(h.fake_fs) do
                 assert_false(path:find(".notionsync-move", 1, true) ~= nil, "temporary left: " .. path)
             end
         end)
     end)
 
-    -- FAT32 cannot tell the two names apart, so the rename goes the long way.
+    -- FAT32 cannot tell the two names apart, so the rename goes the long way:
+    -- moved directly, DocSettings would write the new sidecar and then purge
+    -- the "old" one, which is the same file (the fake is case-insensitive
+    -- like FAT32, and does the same). Keys are compared raw here.
     it("renames_a_change_of_case_only", function()
         with_books({ p1 = "KB/01_foundation.epub" }, function(storage, abs)
             local result = Relocate.apply(storage, { { id = "p1", title = "Foundation", to = "KB/01_Foundation.epub" } })
             assert_eq(result.moved, 1)
             assert_true(has(abs "KB/01_Foundation.epub"))
             assert_false(has(abs "KB/01_foundation.epub"))
+            assert_eq(h.fake_content[abs "KB/01_Foundation.sdr/metadata.epub.lua"], "p1",
+                "the sidecar survived")
+        end)
+    end)
+
+    it("a_file_differing_only_in_case_is_in_the_way", function()
+        with_books({ p1 = "KB/01_A.epub" }, function(storage, abs)
+            h.fake_file(abs "KB/02_b.epub")
+            local result = Relocate.apply(storage, { { id = "p1", title = "B", to = "KB/02_B.epub" } })
+            assert_eq(result.blocked[1].reason, "occupied")
+            assert_true(has(abs "KB/02_b.epub"), "not overwritten")
+            assert_true(has(abs "KB/01_A.epub"))
         end)
     end)
 
@@ -311,6 +329,21 @@ describe("relocate_guards", function()
             assert_eq(reasons.p1, "open")
             assert_eq(reasons.p2, "occupied", "its destination is the open book")
             assert_true(has(abs "KB/01_A.epub"))
+        end)
+    end)
+
+    -- Review F9: opened through another spelling of the same path.
+    it("recognises_the_open_book_through_a_link", function()
+        with_books({ p1 = "KB/01_A.epub" }, function(storage)
+            local real = h.ffiutil.realpath
+            h.ffiutil.realpath = function(path)
+                return real((path:gsub("^/mnt/base%-us/", "/mnt/us/")))
+            end
+            local result = Relocate.apply(storage, { { id = "p1", title = "A", to = "KB/02_A.epub" } },
+                { open_file = "/mnt/base-us/notion/KB/01_A.epub" })
+            h.ffiutil.realpath = real
+            assert_eq(result.moved, 0)
+            assert_eq(result.blocked[1].reason, "open")
         end)
     end)
 

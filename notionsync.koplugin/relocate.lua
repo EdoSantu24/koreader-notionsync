@@ -125,6 +125,10 @@ end
 -- wanted = { { id, title, to }, ... }  where each page belongs this sync; `to`
 --   is relative to save_dir, as stored in sync records
 -- opts.open_file = absolute path of the book open in the reader, if any
+-- opts.moved_to  = the run's { [old folder] = { [new folder] = true } }, shared
+--   by every batch: a parent folder can be emptied only by a later batch (its
+--   database's rows move after its pages), which must still know where the
+--   folder went for its shortcut to follow
 --
 -- Only a record with a real relative path is moved. Records written before
 -- Phase 1 hold a bare filename (no "/"), which says nothing about where the
@@ -170,10 +174,16 @@ function Relocate.apply(storage, wanted, opts)
   if #moves == 0 then return result end
 
   local blocked = {}
-  local open = opts.open_file and fold(opts.open_file)
+  -- Both sides resolved: the reader may have opened the book through a
+  -- different spelling of the same path than save_dir uses.
+  local open, open_real
+  if opts.open_file then
+    open = fold(opts.open_file)
+    open_real = fold(ffiUtil.realpath(opts.open_file) or opts.open_file)
+  end
   for _, move in ipairs(moves) do
-    local real = ffiUtil.realpath(move.from_abs) or move.from_abs
-    if open and (fold(move.from_abs) == open or fold(real) == open) then
+    local real = fold(ffiUtil.realpath(move.from_abs) or move.from_abs)
+    if open and (fold(move.from_abs) == open or real == open or real == open_real) then
       blocked[move] = "open"
     elseif exists(move.to_abs) and not sources[fold(move.to_abs)] then
       blocked[move] = "occupied"
@@ -234,7 +244,8 @@ function Relocate.apply(storage, wanted, opts)
     if move.via then ordered[#ordered + 1] = move end
   end
 
-  local moved_to = {} -- old folder -> { [new folder] = true }
+  local moved_to = opts.moved_to or {} -- old folder -> { [new folder] = true }
+  local emptied = {}                    -- this batch's old folders
   for _, move in ipairs(ordered) do
     if not blocked[move] then
       local from_abs = move.via and storage:absolutePath(move.via) or move.from_abs
@@ -250,6 +261,7 @@ function Relocate.apply(storage, wanted, opts)
           local old_dir = dirname(move.from_abs)
           moved_to[old_dir] = moved_to[old_dir] or {}
           moved_to[old_dir][dirname(move.to_abs)] = true
+          emptied[old_dir] = true
           logger.info("NotionRelocate: moved", move.from, "->", move.to)
         else
           blocked[move] = "failed"
@@ -268,7 +280,7 @@ function Relocate.apply(storage, wanted, opts)
     end
   end
 
-  follow_shortcuts(remove_empty(storage, moved_to), moved_to)
+  follow_shortcuts(remove_empty(storage, emptied), moved_to)
   return result
 end
 

@@ -875,6 +875,7 @@ function NotionSync:runSyncLoop(opts, stats, image_manager)
     trees = {},     -- normalised root id -> { complete, excluded, excluded_ids }
     blocked = {},   -- normalised id -> true: book could not move, do not build
     partial = {},   -- normalised database id -> true: not every row was read
+    moved_to = {},  -- old folder -> { [new folder] = true }, see relocate.lua
   }
 
   self:tick(self:progressText(0, run.count, 0, 0, "", _ "Starting..."), true)
@@ -929,7 +930,27 @@ end
 -- it belongs (relocate.lua). Pages already claimed by an earlier source are
 -- the caller's to leave out.
 function NotionSync:relocate(run, wanted)
-  local result = NotionRelocate.apply(self.storage, wanted, { open_file = self:openDocument() })
+  -- The debug sync reads only a slice of a database, so its names can differ
+  -- from a full sync's (a collision suffix drops when the twin is not
+  -- fetched). Moving there would be undone by the next full sync, and building
+  -- at the slice's name would leave the real book behind, so a page whose
+  -- book is elsewhere is neither moved nor built.
+  if run.opts.max_pages then
+    for _, want in ipairs(wanted) do
+      local record = self.storage.pages[want.id]
+      local path = record and record.path
+      if type(path) == "string" and path:find("/", 1, true) and path ~= want.to then
+        logger.info("NotionSync: debug sync, not moving", path, "->", want.to)
+        run.blocked[id_key(want.id)] = true
+      end
+    end
+    return
+  end
+
+  local result = NotionRelocate.apply(self.storage, wanted, {
+    open_file = self:openDocument(),
+    moved_to = run.moved_to,
+  })
   run.stats.moved = run.stats.moved + result.moved
   for _, item in ipairs(result.blocked) do
     run.blocked[id_key(item.id)] = true

@@ -189,7 +189,8 @@ function NotionStorage:migrateLegacyIds()
     return pages
 end
 
--- Returns should_sync, reason -- one of new, missing, edited, unchanged, adopted.
+-- Returns should_sync, reason -- one of new, missing, edited, relinked,
+-- unchanged, adopted.
 --
 -- The timestamp comparison is exact string equality, deliberately: Notion returns
 -- a canonical ISO 8601 form, so there is nothing to gain from parsing it and no

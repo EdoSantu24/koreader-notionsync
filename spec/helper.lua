@@ -77,7 +77,7 @@ function util.makePath(path)
     M.made_paths[#M.made_paths + 1] = path
     -- Recursive, like the real one: every missing parent is created too.
     local current = path
-    while current and current ~= "" and not M.fake_fs[current] do
+    while current and current ~= "" and not M.fs_find(current) do
         M.fake_fs[current] = "directory"
         current = current:match("^(.*)/[^/]*$")
     end
@@ -121,11 +121,27 @@ M.device = { home_dir = "/mnt/us" }
 --------------------------------------------------------------------------------
 
 M.fake_fs = {}
+-- What each fake file holds, when a test cares: a sidecar's owner, say, so a
+-- swap can prove each book's highlights went with that book. Moves carry it.
+M.fake_content = {}
+
+-- The stored spelling of `path`, matched the way FAT32 matches names: without
+-- regard to case. The device's user partition is FAT32, so a fake that told
+-- "A.epub" from "a.epub" would pass code that breaks there.
+function M.fs_find(path)
+    if M.fake_fs[path] then return path end
+    local folded = path:lower()
+    for p in pairs(M.fake_fs) do
+        if p:lower() == folded then return p end
+    end
+    return nil
+end
 
 lfs = {}
 
 function lfs.attributes(path, what)
-    local mode = M.fake_fs[path]
+    local key = M.fs_find(path)
+    local mode = key and M.fake_fs[key]
     local real_size = nil
 
     if not mode then
@@ -156,12 +172,13 @@ end
 
 -- Like LuaFileSystem's: removes only an empty directory, else nil plus a message.
 function lfs.rmdir(path)
-    if M.fake_fs[path] ~= "directory" then return nil, "No such file or directory" end
-    local prefix = path .. "/"
+    local key = M.fs_find(path)
+    if not key or M.fake_fs[key] ~= "directory" then return nil, "No such file or directory" end
+    local prefix = key:lower() .. "/"
     for p in pairs(M.fake_fs) do
-        if p:sub(1, #prefix) == prefix then return nil, "Directory not empty" end
+        if p:lower():sub(1, #prefix) == prefix then return nil, "Directory not empty" end
     end
-    M.fake_fs[path] = nil
+    M.fake_fs[key] = nil
     return true
 end
 
@@ -223,7 +240,7 @@ local function parent_of(path) return path:match("^(.*)/[^/]*$") end
 function M.fake_file(path)
     M.fake_fs[path] = "file"
     local dir = parent_of(path)
-    while dir and dir ~= "" and not M.fake_fs[dir] do
+    while dir and dir ~= "" and not M.fs_find(dir) do
         M.fake_fs[dir] = "directory"
         dir = parent_of(dir)
     end
@@ -234,18 +251,33 @@ end
 -- REPLACES an existing destination file -- the reason relocate.lua checks
 -- first. Moves a directory's contents with it.
 function M.fake_rename(from, to)
-    if not M.fake_fs[from] then return nil, from .. ": No such file or directory" end
+    local source = M.fs_find(from)
+    if not source then return nil, from .. ": No such file or directory" end
     local dir = parent_of(to)
-    if dir and dir ~= "" and M.fake_fs[dir] ~= "directory" then
+    local dir_key = dir and dir ~= "" and M.fs_find(dir)
+    if dir and dir ~= "" and (not dir_key or M.fake_fs[dir_key] ~= "directory") then
         return nil, to .. ": No such file or directory"
     end
+    -- rename(2) onto an existing directory, or a directory onto a file, fails.
+    local target = M.fs_find(to)
+    if target and target:lower() ~= source:lower() and M.fake_fs[target] ~= M.fake_fs[source] then
+        return nil, to .. ": Is a directory or not a directory"
+    end
+    -- Otherwise the destination is replaced, silently.
+    if target and target:lower() ~= source:lower() then
+        M.fake_fs[target] = nil
+        M.fake_content[target] = nil
+    end
+    local prefix = source:lower() .. "/"
     local moved = {}
     for p, mode in pairs(M.fake_fs) do
-        if p == from or p:sub(1, #from + 1) == from .. "/" then moved[p] = mode end
+        if p == source or p:lower():sub(1, #prefix) == prefix then moved[p] = mode end
     end
     for p, mode in pairs(moved) do
-        M.fake_fs[p] = nil
-        M.fake_fs[to .. p:sub(#from + 1)] = mode
+        local dest = to .. p:sub(#source + 1)
+        local content = M.fake_content[p]
+        M.fake_fs[p], M.fake_content[p] = nil, nil
+        M.fake_fs[dest], M.fake_content[dest] = mode, content
     end
     return true
 end
@@ -266,12 +298,20 @@ function DocSettings.updateLocation(doc_path, new_doc_path, copy)
     assert(type(doc_path) == "string", "DocSettings.updateLocation is dot-called")
     DocSettings.calls[#DocSettings.calls + 1] = { doc_path, new_doc_path, copy }
     local old_dir, old_file = M.sidecar(doc_path)
-    if M.fake_fs[old_file] ~= "file" or not new_doc_path then return end
+    local old_key = M.fs_find(old_file)
+    if not old_key or M.fake_fs[old_key] ~= "file" or not new_doc_path then return end
     local new_dir, new_file = M.sidecar(new_doc_path)
-    M.fake_fs[new_dir] = "directory"
-    M.fake_fs[new_file] = "file"
+    local content = M.fake_content[old_key]
+    -- The real order: flush() writes the new sidecar, THEN purge() removes the
+    -- old one. On a case-only rename both are one file on FAT32, so the purge
+    -- deletes what was just written -- and so does this. relocate.lua goes
+    -- through a temporary name to avoid exactly that.
+    util.makePath(new_dir)
+    local new_key = M.fs_find(new_file) or new_file
+    M.fake_fs[new_key], M.fake_content[new_key] = "file", content
     if not copy then
-        M.fake_fs[old_file] = nil
+        local purged = M.fs_find(old_file)
+        if purged then M.fake_fs[purged], M.fake_content[purged] = nil, nil end
         lfs.rmdir(old_dir)
     end
 end
@@ -326,6 +366,7 @@ M.reader_settings = reader_settings
 -- Returns a function that restores os.rename.
 function M.reset_books()
     M.fake_fs = {}
+    M.fake_content = {}
     M.made_paths = {}
     DocSettings.calls = {}
     ReadHistory.hist = {}
