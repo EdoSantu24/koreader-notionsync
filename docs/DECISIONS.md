@@ -165,3 +165,31 @@ measurements are in `docs/PLAN.md` Phase 7, and KOReader facts in
   the walk's 500-node cap.
   Rejected: no per-book budget.
   Reversal trigger: a real book needs more than 400 requests.
+- **D22. A page fetched within 2 minutes after its edit time is fetched again
+  on the next sync, once.** Notion rounds `last_edited_time` down to the
+  minute (notion-api-facts.md), so an edit made after a sync read the page,
+  in the same minute, leaves the timestamp unchanged and was never noticed.
+  The record of a page (or bundle) whose content was fetched before
+  `newest edit + 120 s` gets `recheck = true`, and `shouldSync` returns
+  `true, "recheck"` for it. The rebuild records a fresh time, which settles
+  it. The 120 s are the minute of rounding plus a minute of slack for the
+  device clock. The time compared is taken before the fetch starts, so a
+  slow fetch cannot hide the risk; a bundle rechecks if any member's edit
+  time is in the window. A device clock more than 60 s behind the edit time
+  is taken as wrong (an unset clock) and does not recheck, or every recent
+  page would be rebuilt on every sync. Exact string comparison of timestamps
+  (CLAUDE.md) is unchanged.
+  Cost: a page synced right after editing it is rebuilt once more on the
+  next sync, counted as updated (a bundle like Foundation: ~40 s once).
+  Rejected: comparing a content hash to skip the second write (same
+  requests, more code, one more record field).
+  Reversal trigger: Notion returns timestamps with seconds.
+- **D23. Mermaid diagrams stay code, labelled as a diagram.** Notion's API
+  returns a Mermaid diagram only as a `code` block with language `mermaid`,
+  and KOReader runs no JavaScript to draw it. The block renders as before,
+  under a "Mermaid diagram (shown as code)" label.
+  Rejected: rendering to a PNG during sync through an online renderer
+  (mermaid.ink), opt-in or always on: it sends the diagram's text to a third
+  party.
+  Reversal trigger: a renderer that runs on the device, or the user opts in
+  to an online one.

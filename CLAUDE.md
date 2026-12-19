@@ -171,7 +171,7 @@ and again when the chapter returns.
 ### Sync state
 
 `<settings dir>/notionsync_state.lua` (a `LuaSettings` file), keyed by Notion page
-id: `{ last_edited, path, root, refs, chapters, synced_at }` (`chapters` for a bundle only). `path` is relative to `save_dir`
+id: `{ last_edited, path, root, refs, chapters, recheck, synced_at }` (`chapters` for a bundle only, `recheck` per D22). `path` is relative to `save_dir`
 (a bare filename in records from before page trees: never read as a move); `root`
 is the owning tree; `refs` is `PageTree.signature` of a parent's `-> child` lines,
 and a change rebuilds it (reason `relinked`), because renaming or deleting a child
@@ -184,11 +184,19 @@ separately, so deleting a book always re-syncs it regardless of timestamps.
 
 `storage:shouldSync(page_id, last_edited, filename, database_name)` returns
 `should_sync, reason` where reason is one of `new`, `missing`, `edited`, `relinked`,
-`unchanged`, `adopted`. Comparison is **exact string equality** on
+`recheck`, `unchanged`, `adopted`. Comparison is **exact string equality** on
 `last_edited_time` — Notion returns a canonical ISO 8601 form, so there is nothing
 to gain from parsing it and no timezone handling to get wrong. The trade is that
 the same instant serialised differently reads as changed, which costs one
 re-download and is tested.
+
+Notion rounds `last_edited_time` down to the minute, so an edit made in the
+minute a sync read the page leaves the timestamp unchanged (D22). A page or
+book whose fetch started less than 120 s after its (newest) edit time is
+recorded with `recheck = true` and fetched once more next sync (reason
+`recheck`, counted as updated). `storage.needsRecheck` takes the time from
+before the first request; `editTime` is the only place a timestamp is parsed,
+and only for this window.
 
 **Migration from the old format.** The previous `<save_dir>/.synced_ids` was
 append-only and recorded ids only, with no timestamps. Those records import with an

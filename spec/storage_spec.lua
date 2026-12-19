@@ -921,3 +921,99 @@ describe("name_budgets", function()
         end
     end)
 end)
+
+-- D22: Notion rounds last_edited_time down to the minute, so an edit made in
+-- the minute a sync read the page leaves the timestamp as it was recorded.
+describe("recheck_rounded_minutes", function()
+    local EDIT = "2026-12-08T10:15:00.000Z"
+    local AT = 1796724900 -- EDIT, by Python's calendar.timegm
+
+    it("reads_notions_timestamps_as_utc", function()
+        assert_eq(Storage.editTime(EDIT), AT)
+        assert_eq(Storage.editTime("1970-01-01T00:00:00.000Z"), 0)
+        assert_eq(Storage.editTime("2024-02-29T23:59:00.000Z"), 1709251140)
+        assert_eq(Storage.editTime("2100-03-01T00:00:00Z"), 4107542400)
+        assert_eq(Storage.editTime("2026-12-08T11:15:00.000+01:00"), AT)
+        assert_eq(Storage.editTime("2026-12-08T09:45:00.000-00:30"), AT)
+    end)
+
+    it("round_trips_every_month_for_a_century", function()
+        for t = 0, 4107542400, 2629743 do
+            local iso = os.date("!%Y-%m-%dT%H:%M:%S.000Z", t)
+            assert_eq(Storage.editTime(iso), t, iso)
+        end
+    end)
+
+    it("an_unreadable_timestamp_has_no_time", function()
+        assert_eq(Storage.editTime("T1"), nil)
+        assert_eq(Storage.editTime(nil), nil)
+        assert_eq(Storage.editTime("2026-12-08 10:15:00"), nil)
+    end)
+
+    it("rechecks_a_page_fetched_within_two_minutes_after_its_edit", function()
+        assert_true(Storage.needsRecheck(EDIT, AT))
+        assert_true(Storage.needsRecheck(EDIT, AT + 59))
+        assert_true(Storage.needsRecheck(EDIT, AT + 119))
+        assert_false(Storage.needsRecheck(EDIT, AT + 120))
+        assert_false(Storage.needsRecheck(EDIT, AT + 86400))
+    end)
+
+    -- A clock a little behind Notion's still rechecks; one far behind (an
+    -- unset clock) must not rebuild every page on every sync.
+    it("a_device_clock_far_behind_never_rechecks", function()
+        assert_true(Storage.needsRecheck(EDIT, AT - 60))
+        assert_false(Storage.needsRecheck(EDIT, AT - 61))
+        assert_false(Storage.needsRecheck(EDIT, 0))
+    end)
+
+    it("an_unreadable_timestamp_or_time_never_rechecks", function()
+        assert_false(Storage.needsRecheck("T1", AT))
+        assert_false(Storage.needsRecheck(nil, AT))
+        assert_false(Storage.needsRecheck(EDIT, nil))
+    end)
+
+    -- A bundle: any member edited just before the fetch.
+    it("a_list_rechecks_if_any_member_is_recent", function()
+        assert_true(Storage.needsRecheck({ "2026-01-01T00:00:00.000Z", EDIT, "T1" }, AT + 10))
+        assert_false(Storage.needsRecheck({ "2026-01-01T00:00:00.000Z", "T1" }, AT + 10))
+        assert_false(Storage.needsRecheck({}, AT))
+    end)
+
+    local function storage()
+        local s = Storage:new("/tmp/notion_sync")
+        s.pages = {}
+        s.outputExists = function() return true end
+        return s
+    end
+
+    it("a_recheck_record_is_rebuilt_once_then_settles", function()
+        local s = storage()
+        s:recordSynced("p", EDIT, "a.epub", "DB", nil, nil, nil, true)
+        assert_eq(s.pages.p.recheck, true)
+        local should, reason = s:shouldSync("p", EDIT, "a.epub", "DB")
+        assert_true(should)
+        assert_eq(reason, "recheck")
+        s:recordSynced("p", EDIT, "a.epub", "DB", nil, nil, nil, false)
+        assert_eq(s.pages.p.recheck, nil)
+        local again, why = s:shouldSync("p", EDIT, "a.epub", "DB")
+        assert_false(again)
+        assert_eq(why, "unchanged")
+    end)
+
+    it("an_edit_or_a_relink_is_still_reported_as_such", function()
+        local s = storage()
+        s:recordSynced("p", EDIT, "a.epub", "DB", nil, "x", nil, true)
+        local _, edited = s:shouldSync("p", "2026-12-08T10:16:00.000Z", "a.epub", "DB", "x")
+        assert_eq(edited, "edited")
+        local _, relinked = s:shouldSync("p", EDIT, "a.epub", "DB", "y")
+        assert_eq(relinked, "relinked")
+    end)
+
+    it("a_missing_book_is_still_missing", function()
+        local s = storage()
+        s:recordSynced("p", EDIT, "a.epub", "DB", nil, nil, nil, true)
+        s.outputExists = function() return false end
+        local _, reason = s:shouldSync("p", EDIT, "a.epub", "DB")
+        assert_eq(reason, "missing")
+    end)
+end)

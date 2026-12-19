@@ -1073,6 +1073,30 @@ describe("syncOnePage_output", function()
         assert_eq(stats.updated, 0)
     end)
 
+    -- D22: an edit in the minute this sync read the page would go unseen.
+    it("a_page_synced_in_its_edit_minute_is_rechecked_next_sync", function()
+        local just_now = os.date("!%Y-%m-%dT%H:%M:00.000Z")
+        local stats, storage = run_page { page = { id = "kb", last_edited_time = just_now } }
+        assert_eq(stats.new, 1)
+        assert_eq(storage.pages.kb.recheck, true)
+    end)
+
+    it("a_page_edited_long_before_the_sync_is_settled", function()
+        local _, storage = run_page()
+        assert_eq(storage.pages.kb.recheck, nil)
+    end)
+
+    it("a_rechecked_page_is_rebuilt_as_an_update_and_settles", function()
+        local stats, storage = run_page(nil, function(storage)
+            storage.pages.kb = { last_edited = EDITED, path = "KB/00_KB.epub", root = "kb",
+                refs = "p1=01_Start_here.epub", recheck = true }
+            storage.outputExists = function() return true end
+        end)
+        assert_eq(stats.updated, 1)
+        assert_eq(stats.unchanged, 0)
+        assert_eq(storage.pages.kb.recheck, nil)
+    end)
+
     it("a_page_that_throws_costs_one_page", function()
         local s = setmetatable({
             syncOnePage = function(_, ctx)
@@ -2633,5 +2657,60 @@ describe("syncBundle_output", function()
         local r = run_book { opts = { dump_xhtml = true } }
         assert_contains(r.dumped["notionsync-debug.xhtml"] or "", '<h1 class="ns-title">Foundation</h1>')
         assert_contains(r.dumped["notionsync-debug-blocks.txt"] or "", "child_page")
+    end)
+end)
+
+-- D22 for a book: any member edited just before the fetch rechecks it.
+describe("sync_bundles_recheck", function()
+    local function run(fn)
+        local restore = h.reset_books()
+        h.fake_fs[NS] = "directory"
+        local ok, err = pcall(fn)
+        restore()
+        if not ok then error(err, 0) end
+    end
+
+    it("a_book_whose_chapter_was_just_edited_is_rebuilt_next_sync", function()
+        run(function()
+            local function world()
+                local w = book_world()
+                w.children.p2[1].last_edited_time = os.date("!%Y-%m-%dT%H:%M:00.000Z")
+                return w
+            end
+            local first = sync_bundle(world(), bundled({ "p2" }))
+            assert_eq(#first.books, 1)
+            assert_eq(first.storage.pages.p2.recheck, true)
+            local second = sync_bundle(world(), bundled({ "p2" }), first.storage)
+            assert_eq(#second.books, 1)
+            assert_eq(second.stats.updated, 1)
+        end)
+    end)
+
+    it("a_book_of_old_edits_is_settled", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            assert_eq(first.storage.pages.p2.recheck, nil)
+            first.storage.pages.p2.recheck = true
+            local second = sync_bundle(book_world(), bundled({ "p2" }), first.storage)
+            assert_eq(#second.books, 1)
+            assert_eq(second.stats.updated, 1)
+            assert_eq(second.storage.pages.p2.recheck, nil)
+            local third = sync_bundle(book_world(), bundled({ "p2" }), first.storage)
+            assert_eq(#third.books, 0)
+        end)
+    end)
+end)
+
+-- KOReader v2026.07.1 names a plugin after its folder and logs a warning on
+-- every start when _meta.lua still sets `name`.
+describe("plugin_meta", function()
+    it("has_no_name_field", function()
+        local meta = h.load_plugin("_meta")
+        assert_eq(meta.name, nil)
+        assert_true(type(meta.fullname) == "string" and meta.fullname ~= "")
+    end)
+
+    it("main_keeps_the_folder_name", function()
+        assert_eq(Sync.name, "notionsync")
     end)
 end)
