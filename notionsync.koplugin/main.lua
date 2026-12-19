@@ -485,7 +485,7 @@ end
 --   title,
 --   items    = { { id, name }, ... }  what can be ticked; sorted here by name,
 --   selected = the current selection; entries are copied whole, so a page
---              keeps its `excluded` set across a re-save,
+--              keeps its `excluded` and `bundled` sets across a re-save,
 --   on_save  = function(selection) end,
 --   open     = function(entry, back, title) end, optional: a ticked row gets
 --              a button that calls it with its selection entry and current
@@ -493,8 +493,9 @@ end
 --   open_label = function(entry) -> text, for that button,
 -- }
 --
--- The selection is copied, `excluded` sets included, so nothing a sub-list
--- changes reaches the settings until Save; leaving without saving drops it.
+-- The selection is copied, `excluded` and `bundled` sets included, so nothing
+-- a sub-list changes reaches the settings until Save; leaving without saving
+-- drops it.
 --
 -- Sorted here rather than by the API: /v1/search's sort options are narrow and
 -- a wrong key is a 400 that would break the picker outright. Sorting by name
@@ -543,7 +544,8 @@ function NotionSync:showToggleList(spec)
   end
 
   -- An entry unticked in this list, kept so ticking it again restores it whole
-  -- (its `excluded` set included) rather than as a bare { id, name }.
+  -- (its `excluded` and `bundled` sets included) rather than as a bare
+  -- { id, name }.
   local dropped = {}
 
   local width, open_width = picker_widths()
@@ -650,7 +652,19 @@ function NotionSync:listSubpages(entry, page_id, title, back, book_of)
   local function show()
     local buttons = {}
     local bundled = in_set(entry.bundled, page_id)
-    if book_of then
+    if book_of and bundled then
+      -- Ticked before an ancestor was: it has no effect while that book
+      -- exists, but must stay possible to untick.
+      buttons[1] = {
+        {
+          text = "✓ " .. T(_ "One book: %1 (inside the book of %2)", title, book_of),
+          callback = function()
+            set_in(entry, "bundled", page_id, false)
+            show()
+          end,
+        },
+      }
+    elseif book_of then
       buttons[1] = { { text = T(_ "In the book of %1", book_of), enabled = false } }
     else
       buttons[1] = {
@@ -968,6 +982,8 @@ function NotionSync:runSync(opts)
     rebuild_deferred = {}, -- D20: { title, ... } books open in the reader
     book_limited = 0,   -- D21: chapters not fetched, book over its budget
     unmapped = 0,       -- D20: saved positions in a removed chapter
+    remap_failed = {},  -- D20: { title, ... } books whose positions could not move
+    book_kept = {},     -- { title, ... } books not rebuilt: page tree incomplete
   }
 
   local image_manager = ImageManager:new()
@@ -1520,6 +1536,9 @@ function NotionSync:syncTree(run, source)
       local book = member_of[node.id]
       if run.blocked[id_key(node.id)] then
         logger.info("NotionSync: not building, its book could not move:", tostring(node.title))
+      elseif node.kind == "page" and self:bookAtRisk(node, book, meta, source.bundled) then
+        logger.warn("NotionSync: page tree incomplete, not rebuilding the book of", tostring(node.title))
+        stats.book_kept[#stats.book_kept + 1] = node.title
       elseif node.kind == "database" then
         self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, root_id)
       else
@@ -1543,19 +1562,56 @@ function NotionSync:syncTree(run, source)
     end
   end
 
-  if not stats.cancelled then self:noteSuperseded(stats, bundles) end
+  -- Not for the debug sync, which looks at one page (as findOrphans).
+  if not stats.cancelled and not opts.max_pages then self:noteSuperseded(stats, bundles) end
+end
+
+-- Whether building this page now could take chapters out of an existing book
+-- only because the walk did not see them. A walk drops a page whose listing
+-- failed, with its subtree (pagetree.lua), so after a transient error a book
+-- would be rebuilt without that chapter -- and D20 would then map the saved
+-- positions of the chapter after it onto the gap, and back onto the wrong
+-- chapter when the missing one returned. The book on the device is kept as it
+-- is until a complete walk.
+--
+-- Only an existing book (its record has `chapters`) is protected, and only
+-- when the walk was incomplete: after a failed listing, a request budget run
+-- out or an abort, always; after a cap (depth, nodes, path length), which is
+-- the same every sync, only if a chapter it has would go missing. A page whose
+-- book was turned off in the picker is the user's choice and is not held back.
+function NotionSync:bookAtRisk(node, book, meta, bundled)
+  if meta.complete then return false end
+  local record = self.storage.pages[node.id]
+  if not (record and type(record.chapters) == "table") then return false end
+  if #meta.errors > 0 or meta.truncated or meta.aborted then return true end
+  if not book then return in_set(bundled, node.id) end
+  local planned = {}
+  for _, chapter in ipairs(book.chapters) do planned[id_key(chapter.id)] = true end
+  for _, id in ipairs(record.chapters) do
+    if not planned[id_key(id)] then return true end
+  end
+  return false
 end
 
 -- D17: a bundled page's own per-page book, from before it was bundled, stays
 -- where it is and keeps its record, so turning bundle mode off reuses it. It
 -- is no longer updated, so it is reported each sync while it is there (the
 -- D12 pattern), and its record goes once the book itself has gone.
+--
+-- Only once the book on the device holds the page: a book whose first build
+-- failed, or that waits for the reader to close it, replaces nothing yet.
 function NotionSync:noteSuperseded(stats, bundles)
   for _, bundle in ipairs(bundles) do
     local book = self.storage:relativePath(bundle.head.filename, bundle.head.dir)
+    local head = self.storage.pages[bundle.head.id]
+    local in_book = {}
+    if head and type(head.chapters) == "table" and head.path == book
+      and util.pathExists(self.storage:absolutePath(book)) then
+      for _, id in ipairs(head.chapters) do in_book[id_key(id)] = true end
+    end
     for index = 2, #bundle.chapters do
       local id = bundle.chapters[index].id
-      local record = self.storage.pages[id]
+      local record = in_book[id_key(id)] and self.storage.pages[id]
       local path = record and record.path
       if type(path) == "string" and path:find("/", 1, true) and path ~= book then
         if util.pathExists(self.storage:absolutePath(path)) then
@@ -1800,6 +1856,14 @@ function NotionSync:syncBundle(ctx)
           return nil, "cancelled"
         end
         if not blocks then
+          -- D21: the book's budget ran out inside this chapter's own listing.
+          -- That is the book limit, recorded as built, not a failure: a
+          -- failure would rebuild the book every sync and run out again.
+          if meta.truncated and remaining <= 0 then
+            stats.book_limited = stats.book_limited + 1
+            loaded.notice = _ "Not fetched: this book reached its request limit."
+            return {}
+          end
           -- D19: a visible placeholder, a failure in the summary, and a
           -- record the next sync will not match, so the book is rebuilt.
           logger.warn("NotionSync: no blocks for chapter", tostring(chapter.id), tostring(meta.fatal))
@@ -1824,6 +1888,12 @@ function NotionSync:syncBundle(ctx)
           links = links,
           notice = loaded.notice,
         }
+        -- The debug sync dumps what it builds; for a book, its first chapter.
+        if index == 1 and ctx.opts and ctx.opts.dump_xhtml then
+          self:writeDebugFile("notionsync-debug.xhtml", doc)
+          self:writeDebugFile("notionsync-debug-blocks.txt",
+            self:describeBlocks(loaded.blocks or {}, image_map))
+        end
         loaded.blocks = nil
         for btype, n in pairs(render_ctx.unsupported or {}) do
           stats.unsupported[btype] = (stats.unsupported[btype] or 0) + n
@@ -1863,7 +1933,10 @@ function NotionSync:syncBundle(ctx)
       if remapped then
         stats.unmapped = stats.unmapped + (unmapped or 0)
       else
+        -- The record already holds the new chapter order, so no later sync
+        -- can retry this: the user must hear about it.
         logger.warn("NotionSync: could not move saved positions for", output_path, tostring(changed_or_err))
+        stats.remap_failed[#stats.remap_failed + 1] = ctx.title
       end
     end
   elseif err == "cancelled" then
@@ -1975,6 +2048,14 @@ function NotionSync:showSyncReport(stats, image_manager)
     lines[#lines + 1] = T(_ "%1 saved position(s) were in a removed chapter, left as they are",
       stats.unmapped)
   end
+  local remap_failed = stats.remap_failed or {}
+  if #remap_failed > 0 then
+    lines[#lines + 1] = T(_ "Saved positions not moved: %1 (see crash.log)", abbreviated(remap_failed))
+  end
+  local book_kept = stats.book_kept or {}
+  if #book_kept > 0 then
+    lines[#lines + 1] = T(_ "Not rebuilt, page tree incomplete: %1", abbreviated(book_kept))
+  end
 
   local unsupported = {}
   for btype, count in pairs(stats.unsupported) do
@@ -1991,7 +2072,7 @@ function NotionSync:showSyncReport(stats, image_manager)
   -- 5, because `and nil` is falsy and falls through to the `or`. This shipped
   -- broken twice, so the timeout now has a test.
   local timeout = 5
-  if stats.failed > 0 or stats.cancelled then
+  if stats.failed > 0 or stats.cancelled or #remap_failed > 0 then
     timeout = nil
   end
 

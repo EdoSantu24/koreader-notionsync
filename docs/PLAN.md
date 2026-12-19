@@ -1,7 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-6 done.** Phase 7 (bundle mode) revived 2026-12-19: decided
-(D14-D21), in progress. D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-6 done.** **Phase 7 (bundle mode) done 2026-12-19** (D14-D21, PR #21). D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -273,7 +272,7 @@ Evidence and method in `docs/notion-api-facts.md`.
   stays in the set, harmlessly. D12's known limit (an excluded subtree under a
   renamed ancestor is reported) is unchanged.
 
-### Phase 7: Bundle mode -- IN PROGRESS (revived 2026-12-19)
+### Phase 7: Bundle mode -- DONE 2026-12-19
 Revives the deferred entry. It partly reverses D1 for the subtrees the user
 opts in, and only for them: a tree, or part of a tree, not in bundle mode syncs
 exactly as Phases 1-6 left it (D7 and every path unchanged). Every proposal
@@ -453,6 +452,25 @@ Known limits:
   in its later chapters then open at the start of the book (no remap back).
 - The `[table_of_contents]` placeholder is pre-existing and also appears in
   per-page books.
+- The picker's "N book(s)" counts ticked pages, including one ticked inside
+  another book (where it has no effect). Such a page shows "(inside the book
+  of ...)" and can be unticked there. Ids ticked under a page that is later
+  excluded are never cleaned up, like stale `excluded` ids.
+
+Reviewed in Antigravity (PR #21): 9 findings, all fixed.
+- An incomplete walk no longer rebuilds an existing book with fewer chapters,
+  or turns it back into a page. It is kept, and the summary reports "Not
+  rebuilt, page tree incomplete". That case would have corrupted remapped
+  positions.
+- The book budget running out inside a chapter's listing counts as the book
+  limit, not a failure, so there is no rebuild loop.
+- Replaced per-page books are reported only once the book holds their pages,
+  and never in the debug sync.
+- A failed remap is shown in the summary, which then stays on screen.
+- An annotation spanning a removed chapter is left whole.
+- The debug sync dumps a book's first chapter.
+- New `syncBundle_output` specs drive the real `buildBook` with images and
+  progress.
 
 ### Deferred
 - **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one

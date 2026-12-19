@@ -54,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rebuilt while it is open. The per-page books those pages had before stay on
   the device, and are listed in the summary until you delete them. A page that
   cannot be fetched shows as a placeholder chapter and is retried on the next
-  sync.
+  sync. A book is never rebuilt with pages missing because a sync could not
+  list them: it is kept as it was until the next complete sync.
 
 ### Changed
 

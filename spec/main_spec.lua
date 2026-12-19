@@ -507,6 +507,7 @@ end
 --   children  = { [id] = { block, ... } }            child_page / child_database
 --   content   = { [id] = { block, ... } }            other blocks, after children
 --   fail_children = { [id] = reason },
+--   paged     = { [id] = true }                      listing takes two requests
 --   on_get_page = function() end,                    hook, runs before answering
 --   truncated = { [db_id] = true },                  getAllPages hit its limit
 --   setup     = function(storage) end,               runs before the sync
@@ -533,7 +534,7 @@ local function world_api(world)
             local canonical = (world.canonical or {})[id] or id
             return true, { id = canonical, last_edited_time = EDITED, properties = title_props(title) }
         end,
-        getBlockChildren = function(_, id)
+        getBlockChildren = function(_, id, cursor)
             world.listings = (world.listings or 0) + 1
             world.listed = world.listed or {}
             world.listed[#world.listed + 1] = id
@@ -544,6 +545,10 @@ local function world_api(world)
             local results = {}
             for _, b in ipairs((world.children or {})[id] or {}) do results[#results + 1] = b end
             for _, b in ipairs((world.content or {})[id] or {}) do results[#results + 1] = b end
+            -- `paged`: the listing comes in two cursor pages, the first empty.
+            if (world.paged or {})[id] and cursor == nil then
+                return true, { results = {}, has_more = true, next_cursor = "page2" }
+            end
             return true, { results = results, has_more = false }
         end,
     }
@@ -1961,7 +1966,7 @@ end
 -- `storage` carries state from one sync to the next. Returns
 -- { pages = { [id] = ctx }, books = { { opts, docs = { [file] = xhtml } } },
 --   stats, text, storage }.
-local function sync_bundle(world, selection, storage)
+local function sync_bundle(world, selection, storage, run_opts)
     h.Trapper.resetRecorder()
     h.shown = {}
     local result = { pages = {}, books = {} }
@@ -2003,8 +2008,9 @@ local function sync_bundle(world, selection, storage)
             Sync.showSyncReport(self, st, images)
         end,
     }, { __index = Sync })
-    s:runSync({})
+    s:runSync(run_opts or {})
     result.text = h.shown[#h.shown].text
+    result.timeout = h.shown[#h.shown].timeout
     result.storage = storage
     return result
 end
@@ -2300,6 +2306,141 @@ describe("sync_bundles", function()
     end)
 end)
 
+describe("sync_bundles_review", function()
+    local restore
+    local function run(fn)
+        restore = h.reset_books()
+        h.fake_fs[NS] = "directory"
+        local ok, err = pcall(fn)
+        restore()
+        if not ok then error(err, 0) end
+    end
+    -- Foundation with two child pages that are listed by the walk.
+    local function listed_world()
+        local w = book_world()
+        w.children.p2 = {
+            page_block("p3", "Child", true), page_block("p6", "Second", true), db_block("db2", "Notes"),
+        }
+        w.children.p3, w.children.p6 = {}, {}
+        return w
+    end
+
+    -- F1: a walk that lost a member to a failed listing must not shrink an
+    -- existing book; the member would come back next sync, and its saved
+    -- positions would be remapped onto the wrong chapter.
+    it("an_incomplete_walk_does_not_shrink_an_existing_book", function()
+        run(function()
+            local first = sync_bundle(listed_world(), bundled({ "p2" }))
+            assert_eq(table.concat(first.storage.pages.p2.chapters, ","), "p2,p3,p6")
+            local world = listed_world()
+            world.fail_children = { p3 = "HTTP 500" }
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(#r.books, 0, "the book is not rebuilt")
+            assert_eq(table.concat(r.storage.pages.p2.chapters, ","), "p2,p3,p6")
+            assert_contains(r.text, "Not rebuilt, page tree incomplete: Foundation")
+        end)
+    end)
+
+    it("an_incomplete_walk_does_not_turn_a_book_back_into_a_page", function()
+        run(function()
+            local w0 = listed_world()
+            table.remove(w0.children.p2, 2)
+            local first = sync_bundle(w0, bundled({ "p2" }))
+            local world = listed_world()
+            table.remove(world.children.p2, 2)
+            world.fail_children = { p3 = "HTTP 500" }
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(r.pages.p2, nil, "not rebuilt as one page")
+            assert_eq(#r.books, 0)
+            assert_eq(table.concat(r.storage.pages.p2.chapters, ","), "p2,p3")
+        end)
+    end)
+
+    it("a_depth_capped_walk_still_builds_a_new_book", function()
+        run(function()
+            local world = listed_world()
+            world.children.p3 = { page_block("p7", "Deep", true) }
+            world.children.p7 = { page_block("p8", "Deeper", true) }
+            world.children.p8 = { page_block("p9", "Deepest", true) }
+            world.children.p9 = { page_block("p10", "Too deep", false) }
+            local r = sync_bundle(world, bundled({ "p2" }))
+            assert_eq(#r.books, 1)
+        end)
+    end)
+
+    -- F2: the book's budget running out inside a chapter's own pagination is
+    -- the book limit (D21), not a failure: no rebuild loop.
+    it("a_chapter_cut_by_the_book_budget_is_limited_not_failed", function()
+        run(function()
+            local world = { pages = { kb = "KB" }, children = { kb = {} }, paged = { q399 = true } }
+            for i = 1, 399 do world.children.kb[i] = page_block("q" .. i, "Leaf " .. i, false) end
+            local r = sync_bundle(world, bundled({ "kb" }))
+            assert_eq(r.stats.failed, 0)
+            assert_eq(r.stats.book_limited, 1)
+            assert_contains(r.books[1].docs["c400.xhtml"], "reached its request limit")
+            local again = sync_bundle(world, bundled({ "kb" }), r.storage)
+            assert_eq(#again.books, 0, "an unchanged book is not rebuilt again")
+        end)
+    end)
+
+    -- F3: per-page books are "replaced" only once the book holds their pages.
+    local function switching_storage()
+        local storage = Storage:new(NS)
+        storage.pages.p2 = { last_edited = EDITED, path = "KB/02_Foundation/00_Foundation.epub", root = "kb" }
+        storage.pages.p3 = { last_edited = EDITED, path = "KB/02_Foundation/01_Child.epub", root = "kb" }
+        h.fake_file(at "KB/02_Foundation/00_Foundation.epub")
+        h.fake_file(at "KB/02_Foundation/01_Child.epub")
+        return storage
+    end
+
+    it("does_not_report_replaced_books_when_the_book_failed_to_build", function()
+        run(function()
+            local world = book_world()
+            world.fail_book = "archive error"
+            local r = sync_bundle(world, bundled({ "p2" }), switching_storage())
+            assert_not_contains(r.text, "replaced by a book")
+        end)
+    end)
+
+    it("does_not_report_replaced_books_while_the_book_waits_to_be_closed", function()
+        run(function()
+            local world = book_world()
+            world.ui = { document = { file = at "KB/02_Foundation/00_Foundation.epub" } }
+            local r = sync_bundle(world, bundled({ "p2" }), switching_storage())
+            assert_contains(r.text, "Rebuilt once closed")
+            assert_not_contains(r.text, "replaced by a book")
+        end)
+    end)
+
+    it("the_debug_sync_neither_reports_nor_forgets_replaced_books", function()
+        run(function()
+            local storage = switching_storage()
+            local first = sync_bundle(book_world(), bundled({ "p2" }), storage)
+            h.fake_fs[at "KB/02_Foundation/01_Child.epub"] = nil
+            local r = sync_bundle(book_world(), bundled({ "p2" }), first.storage, { max_pages = 1 })
+            assert_not_contains(r.text, "replaced by a book")
+            assert_true(r.storage.pages.p3 ~= nil, "a debug sync forgets nothing")
+        end)
+    end)
+
+    -- F4: a failed remap is a problem the user sees, not just a log line.
+    it("reports_a_failed_remap_and_keeps_the_report_on_screen", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local world = book_world()
+            table.insert(world.children.p2, 1, page_block("p5", "Inserted", false))
+            local real_open = h.DocSettings.open
+            h.DocSettings.open = function() error("sidecar unreadable") end
+            local ok, r = pcall(sync_bundle, world, bundled({ "p2" }), first.storage)
+            h.DocSettings.open = real_open
+            if not ok then error(r, 0) end
+            assert_contains(r.text, "Saved positions not moved: Foundation")
+            assert_eq(r.timeout, nil)
+            assert_true(h.logger.logged("warn", "could not move saved positions"))
+        end)
+    end)
+end)
+
 describe("bundle_picker", function()
     local function root_page(id, title)
         return { id = id, parent = { type = "workspace", workspace = true }, properties = title_props(title) }
@@ -2368,5 +2509,129 @@ describe("bundle_picker", function()
         row("Back")[1].callback()
         row("Save")[1].callback()
         assert_eq(saved.selected_pages[1].bundled, nil)
+    end)
+
+    -- F8: a page ticked before its ancestor can still be unticked.
+    it("a_ticked_page_inside_another_book_can_be_unticked", function()
+        local _, saved = open({ { id = "kb", name = "KB", bundled = { kb = true, p2 = true } } })
+        row("KB")[2].callback()
+        row("Foundation")[2].callback()
+        assert_eq(dialog().buttons[1][1].text, "✓ One book: Foundation (inside the book of KB)")
+        dialog().buttons[1][1].callback()
+        assert_eq(dialog().buttons[1][1].text, "In the book of KB")
+        row("Back")[1].callback()
+        row("Back")[1].callback()
+        row("Save")[1].callback()
+        assert_eq(saved.selected_pages[1].bundled.p2, nil)
+        assert_eq(saved.selected_pages[1].bundled.kb, true)
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- syncBundle, for real: chapters, images and progress into the fake archiver
+--------------------------------------------------------------------------------
+
+describe("syncBundle_output", function()
+    local tmpdir = (os.getenv("TEMP") or os.getenv("TMPDIR") or "/tmp"):gsub("\\", "/")
+    local Bundle = h.load_plugin("bundle")
+    local PNG = "\137PNG\13\10\26\10" .. string.rep("x", 60)
+
+    local function image(url)
+        return { id = "img-" .. url, type = "image", has_children = false,
+            image = { type = "external", external = { url = url } } }
+    end
+
+    -- Foundation (p2) with one child (p3); both use "shared.png", p3 also "own.png".
+    local function run_book(over)
+        over = over or {}
+        h.archives = {}
+        local nodes = {
+            { kind = "page", id = "p2", title = "Foundation", last_edited = EDITED,
+              dir = "KB/02_Foundation", filename = "00_Foundation.epub", parent = "kb" },
+            { kind = "page", id = "p3", title = "Child", last_edited = EDITED,
+              dir = "KB/02_Foundation", filename = "01_Child.epub", parent = "p2" },
+        }
+        local book = Bundle.plan(nodes, { p2 = true })[1]
+        local content = {
+            p2 = { page_block("p3", "Child", false), image("https://x/shared.png") },
+            p3 = { image("https://x/shared.png"), image("https://x/own.png") },
+        }
+        local storage = Storage:new(tmpdir)
+        storage.getOutputPath = function(_, filename) return tmpdir .. "/ns_bundle_" .. filename end
+        local fetched, ticks, dumped = {}, {}, {}
+        local s
+        s = setmetatable({
+            api = {
+                getBlockChildren = function(_, id)
+                    return true, { has_more = false, results = content[id] or {} }
+                end,
+            },
+            storage = storage,
+            max_depth = 3,
+            request_budget = 40,
+            sync_alive = true,
+            tick = function(self, text)
+                ticks[#ticks + 1] = text
+                return self.sync_alive
+            end,
+            writeDebugFile = function(_, name, text) dumped[name] = text end,
+        }, { __index = Sync })
+        local stats = fake_stats { book_limited = 0, unmapped = 0, rebuild_deferred = {}, remap_failed = {} }
+        s:guardedSyncOnePage({
+            index = 1, count = 1, stats = stats, opts = over.opts or {},
+            image_manager = { fetch = function(_, url)
+                fetched[#fetched + 1] = url
+                if over.cancel_after_image and #fetched >= over.cancel_after_image then s.sync_alive = false end
+                return PNG, "image/png"
+            end },
+        }, {
+            page = { id = "p2", last_edited_time = EDITED },
+            title = "Foundation", filename = "00_Foundation.epub", dir = "KB/02_Foundation",
+            root = "kb", author = "KB", bundle = book, db_references = {},
+            page_index = 1, page_count = 1,
+        })
+        local writer = h.archives[#h.archives]
+        return { stats = stats, writer = writer, fetched = fetched, ticks = ticks, dumped = dumped,
+            storage = storage }
+    end
+
+    it("writes_chapters_and_images_through_the_real_book_builder", function()
+        local r = run_book()
+        assert_eq(r.stats.new, 1, "built: " .. table.concat(r.stats.failed_titles, ","))
+        local paths = table.concat(r.writer:entryPaths(), ",")
+        for _, p in ipairs { "OEBPS/c001.xhtml", "OEBPS/c002.xhtml", "OEBPS/images/img00001.png",
+            "OEBPS/images/img00002.png", "OEBPS/toc.ncx", "OEBPS/content.opf" } do
+            assert_contains(paths, p)
+        end
+        assert_not_contains(paths, "img00003", "the shared image is embedded once")
+        assert_eq(table.concat(r.fetched, ","), "https://x/shared.png,https://x/own.png")
+        assert_contains(r.writer:entry("OEBPS/c002.xhtml").content, 'src="images/img00001.png"')
+        assert_contains(r.writer:entry("OEBPS/c001.xhtml").content, '<a href="c002.xhtml">-&gt; Child</a>')
+        assert_eq(table.concat(r.storage.pages.p2.chapters, ","), "p2,p3")
+    end)
+
+    it("reports_progress_in_the_fixed_three_line_shape", function()
+        local r = run_book()
+        local saw_image = false
+        for _, text in ipairs(r.ticks) do
+            local _, newlines = text:gsub("\n", "")
+            assert_eq(newlines, 2, "three lines: " .. text)
+            if text:find("Chapter 2/2, image 2", 1, true) then saw_image = true end
+        end
+        assert_true(saw_image, "image progress is reported per chapter")
+    end)
+
+    it("a_cancel_during_an_image_fails_the_book_cleanly", function()
+        local r = run_book { cancel_after_image = 1 }
+        assert_true(r.stats.cancelled)
+        assert_eq(r.stats.new, 0)
+        assert_eq(r.storage.pages.p2, nil, "nothing recorded")
+    end)
+
+    -- F7: the debug sync dumps the first chapter of a book it reaches.
+    it("the_debug_sync_dumps_the_first_chapter", function()
+        local r = run_book { opts = { dump_xhtml = true } }
+        assert_contains(r.dumped["notionsync-debug.xhtml"] or "", '<h1 class="ns-title">Foundation</h1>')
+        assert_contains(r.dumped["notionsync-debug-blocks.txt"] or "", "child_page")
     end)
 end)

@@ -161,7 +161,12 @@ last; `build` is its one-chapter case, with unchanged output.
   in-memory settings back on close.
 
 The chapters' old per-page books are kept and reported until deleted
-(`noteSuperseded`, D17).
+(`noteSuperseded`, D17), once the book on the device holds them.
+
+`bookAtRisk` keeps an existing book unchanged after an incomplete walk. A
+failed listing drops a page from the walk, and rebuilding without that
+chapter would make D20 remap positions onto the wrong chapter twice: once now,
+and again when the chapter returns.
 
 ### Sync state
 

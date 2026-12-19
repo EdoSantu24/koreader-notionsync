@@ -192,7 +192,7 @@ end
 -- A book with one spine item writes no [N], and a step without an index
 -- resolves to the first match: such an xpointer is chapter 1.
 
--- old_ids/new_ids -> { [old index] = new index }, identical, unmapped_any
+-- old_ids/new_ids -> { [old index] = new index }, identical
 local function index_map(old_ids, new_ids)
   local new_index = {}
   for i, id in ipairs(new_ids) do new_index[id_key(id)] = i end
@@ -252,17 +252,23 @@ function Bundle.remapSettings(settings, old_ids, new_ids)
     local touched = false
     for _, item in ipairs(annotations) do
       if type(item) == "table" then
-        local lost_here = false
+        -- All or nothing: a highlight with one end in a removed chapter is
+        -- left whole, never half moved.
+        local next_values, lost_here, differs = {}, false, false
         for _, field in ipairs { "page", "pos0", "pos1" } do
           local out, lost = moved(item[field])
           if lost then
             lost_here = true
           elseif out ~= item[field] then
-            item[field] = out
-            touched = true
+            next_values[field], differs = out, true
           end
         end
-        if lost_here then unmapped = unmapped + 1 end
+        if lost_here then
+          unmapped = unmapped + 1
+        elseif differs then
+          for field, value in pairs(next_values) do item[field] = value end
+          touched = true
+        end
       end
     end
     if touched then
@@ -281,7 +287,9 @@ function Bundle.remapSettings(settings, old_ids, new_ids)
       for _, item in ipairs(list) do
         if type(item) == "table" then
           local out, lost = moved(item.xpointer)
-          if not lost and out ~= item.xpointer then
+          if lost then
+            unmapped = unmapped + 1
+          elseif out ~= item.xpointer then
             item.xpointer = out
             touched = true
           end

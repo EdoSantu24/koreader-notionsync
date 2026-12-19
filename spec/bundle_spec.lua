@@ -255,3 +255,31 @@ describe("bundle_remap", function()
         assert_eq(h.sidecars[BOOK].annotations[1].page, 12)
     end)
 end)
+
+describe("bundle_remap_review", function()
+    local BOOK = "/mnt/us/notion/KB/00_KB.epub"
+
+    -- F6: an annotation with one end in a removed chapter is left whole.
+    it("leaves_an_annotation_spanning_a_removed_chapter_untouched", function()
+        h.sidecars[BOOK] = { annotations = { {
+            page = "/body/DocFragment[2]/body/p[9]", pos0 = "/body/DocFragment[2]/body/p[9]/text().0",
+            pos1 = "/body/DocFragment[3]/body/p[1]/text().4" } } }
+        h.sidecar_flushes = {}
+        local _, unmapped = Bundle.remapSidecar(BOOK, { "a", "b", "gone" }, { "x", "a", "b" })
+        assert_eq(unmapped, 1)
+        local a = h.sidecars[BOOK].annotations[1]
+        assert_eq(a.page, "/body/DocFragment[2]/body/p[9]")
+        assert_eq(a.pos1, "/body/DocFragment[3]/body/p[1]/text().4")
+    end)
+
+    it("counts_handmade_entries_in_a_removed_chapter", function()
+        local settings = { data = {
+            handmade_toc = { { xpointer = "/body/DocFragment[2]/body/h1" } },
+            handmade_flow_points = { { xpointer = "/body/DocFragment[2]/body/p[1]" } },
+        } }
+        function settings:readSetting(k) return self.data[k] end
+        function settings:saveSetting(k, v) self.data[k] = v end
+        local _, unmapped = Bundle.remapSettings(settings, { "a", "gone" }, { "a" })
+        assert_eq(unmapped, 2)
+    end)
+end)
