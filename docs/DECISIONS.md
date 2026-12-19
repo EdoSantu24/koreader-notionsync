@@ -96,3 +96,72 @@ for them. Detail in `docs/PLAN.md` Phase 6.
   nothing on screen would show the action exists).
   Reversal trigger: the button's share of the row truncates too many page
   names to be usable.
+
+---
+
+## 2026-12-19: Bundle mode (Phase 7, D14-D21)
+
+Context: the deferred Phase 7 is revived by the maintainer. Design and
+measurements are in `docs/PLAN.md` Phase 7, and KOReader facts in
+`docs/notion-api-facts.md`. All eight proposals were accepted as made.
+
+- **D14. Extends D1: any subtree can be opted in to one book.** It is stored
+  as a `bundled` set (`{ [page id] = true }`) on the `selected_pages` entry
+  beside `excluded`, and compared with `idKey`. It is toggled by a "One book"
+  row at the top of each Subpages list. The outermost bundled page wins. D1
+  still holds for everything not opted in, and such a tree syncs byte for
+  byte as before.
+  Rejected: whole root only (no way to bundle just Foundation); a global
+  setting (every tree pays the rebuild cost).
+  Reversal trigger: bundles prove confusing enough that per-root is all
+  anyone uses.
+- **D15. A bundle replaces its head page's own `00_` book, at the same
+  path.** The head page is chapter 1, rendered as its per-page book is, so
+  its position and highlights stay valid. Toggling never moves a book.
+  Rejected: a file beside the folder (moves the head's book on every toggle,
+  and shows two entries with one name).
+  Reversal trigger: the book inside its folder proves hard to find.
+- **D16. Databases inside a bundled subtree stay folders of per-row books
+  (D5, D7).** A chapter refers to one by its path relative to the book's
+  folder.
+  Rejected: rows as chapters (the KB becomes a ~10.8 MB book rebuilt in
+  ~4-5 min on any edit to any of 61 pages).
+  Reversal trigger: a database small and static enough to read as chapters
+  is wanted.
+- **D17. Per-page books of bundled pages are left in place, their records
+  kept, and reported each sync until deleted.** This is the D12 pattern:
+  deleting them drops the line and their records. They are never reported as
+  "no longer in Notion". Their reading position does not carry into the book.
+  Rejected: left silently (stale books look live); moved aside to a hidden
+  folder (hides books that hold highlights).
+  Reversal trigger: the report line proves to be noise.
+- **D18. In-book links, inside a bundle only, for targets that are chapters
+  of the same book.** These are `child_page` references, `link_to_page`,
+  page mentions, and inline links whose URL ends in a chapter's id. Other
+  targets, and every per-page book, render as before.
+  Rejected: without inline URLs; `child_page` only.
+- **D19. A chapter whose page cannot be fetched becomes a visible
+  placeholder.** The page counts as failed, and the record is marked so that
+  the next sync rebuilds the book. A cancel or an archive error still fails
+  the whole book and keeps the old one.
+  Rejected: failing the whole book (one persistently failing page would block
+  it forever).
+- **D20. After a rebuild, the sidecar's xpointers are remapped by chapter
+  id.** This covers `last_xpointer`, `annotations` (`page`, `pos0`, `pos1`),
+  `handmade_toc` and `handmade_flow_points`, from `DocFragment[old]` to
+  `DocFragment[new]`. Annotations in a removed chapter are left as they are
+  and reported. A bundle open in the reader is not rebuilt that sync. KOReader
+  keys positions by spine index and never notices a rebuilt file, so without
+  this a chapter added earlier silently moves the reader into another chapter.
+  Rejected: accept and document.
+  Cost: the plugin depends on those KOReader sidecar fields (checked at
+  v2026.07.1). In `hash` sidecar mode a rebuild orphans the sidecar anyway.
+  Reversal trigger: KOReader changes those fields, or starts validating
+  positions itself.
+- **D21. A bundle has a budget of 400 requests on top of each chapter's own
+  (`request_budget`).** Once it is spent, the remaining chapters are visible
+  "not fetched" placeholders and the summary reports it. The book is recorded
+  as built, as an over-budget page is today. The chapter count is bounded by
+  the walk's 500-node cap.
+  Rejected: no per-book budget.
+  Reversal trigger: a real book needs more than 400 requests.

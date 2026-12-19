@@ -51,6 +51,7 @@ Releases: push to `main` produces a dev artifact; pushing a `v*` tag produces a 
 - `epub.lua` — EPUB 2 assembly via KOReader's `ffi/archiver`: streams images, writes the package documents, verifies the archive.
 - `imagemanager.lua` — fetches image bytes into memory (`fetch(url) -> content, content_type`). Deliberately knows nothing about the filesystem.
 - `storage.lua` — filesystem layout, filename sanitisation, sync-history file. It does **not** write EPUBs; that is `epub.lua`'s job.
+- `bundle.lua` — bundle mode (Phase 7, D14-D21): plans one book per bundled subtree from the walk's nodes (`plan`, `links`, `databaseReferences`, `signature`), and `remapSidecar` moves KOReader's saved xpointers (`/body/DocFragment[N]`, N = spine index) to their chapter's new index after a rebuild. No network, no archive.
 - `relocate.lua` — moves a book whose page now lives at a different path (rename, reorder, move, file -> folder), carrying KOReader's sidecar, history and collections the way the file manager does. Runs before anything is built, as one batch per tree or database, through a temporary name for cycles; never overwrites, and skips the book open in the reader.
 
 There is no Markdown anywhere in the pipeline any more. `converter.lua` and the vendored `markdown.lua` were deleted: routing through a Markdown 1.0.1 parser was the cause of most known bugs, and it cost 1212 lines to keep.
@@ -129,10 +130,48 @@ because a hand-edited settings file may hold them undashed. `showToggleList`
 copies the selection, `excluded` included, so nothing reaches the settings
 until Save.
 
+### Bundle mode
+
+A selection entry's `bundled` set (D14, toggled by the "One book" row at the top
+of each Subpages list; outermost wins) makes a page and every page under it one
+EPUB. `syncTree` asks `NotionBundle.plan(kept, bundled)` which nodes are
+chapters: they are left out of `relocate`'s batch and of the node loop, and
+the head goes through `syncOnePage`, which hands off to `syncBundle`. The book
+sits at the head's own `00_` path (D15). The head is chapter 1, rendered as its
+per-page book, so an xpointer from that book (no `[N]` when the spine has one
+item) still resolves. Databases inside stay folders (D16).
+
+The book's record is the head's own record. `refs` holds `NotionBundle.signature`
+(which starts with the line `bundle`, so it can never equal a D11 signature) and
+`chapters` the spine's ids. `shouldSync` is unchanged: any member edited,
+added, removed, renamed, reordered or excluded rebuilds the whole book, and an
+unchanged one costs nothing beyond the walk. `epub.buildBook` takes one chapter
+at a time (`load` → its images → `render` → write) and writes the OPF and NCX
+last; `build` is its one-chapter case, with unchanged output.
+
+`writeBook` is the seam the specs drive. Four details are load-bearing:
+
+- A chapter that fails to fetch is a placeholder, and the record gets a
+  `!failed` line so the next sync rebuilds (D19).
+- The book has its own budget of 400 requests (D21).
+- After a rebuild, `remapSidecar` moves `last_xpointer`, the annotations and
+  the handmade TOC to their new chapter index (D20). KOReader never notices a
+  rebuilt file, so nothing else would.
+- A book open in the reader is not rebuilt, because the reader writes its
+  in-memory settings back on close.
+
+The chapters' old per-page books are kept and reported until deleted
+(`noteSuperseded`, D17), once the book on the device holds them.
+
+`bookAtRisk` keeps an existing book unchanged after an incomplete walk. A
+failed listing drops a page from the walk, and rebuilding without that
+chapter would make D20 remap positions onto the wrong chapter twice: once now,
+and again when the chapter returns.
+
 ### Sync state
 
 `<settings dir>/notionsync_state.lua` (a `LuaSettings` file), keyed by Notion page
-id: `{ last_edited, path, root, refs, synced_at }`. `path` is relative to `save_dir`
+id: `{ last_edited, path, root, refs, chapters, synced_at }` (`chapters` for a bundle only). `path` is relative to `save_dir`
 (a bare filename in records from before page trees: never read as a move); `root`
 is the owning tree; `refs` is `PageTree.signature` of a parent's `-> child` lines,
 and a change rebuilds it (reason `relinked`), because renaming or deleting a child

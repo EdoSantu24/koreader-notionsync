@@ -82,3 +82,40 @@ Details relied on by `relocate.lua` (read at the tag, 2026-12-09):
   `folder_shortcuts` (read with a default, so shared), and it does not flush.
 - The file manager moves with `/bin/mv`; KOReader removes empty folders with
   `lfs.rmdir` (`util.removePath`) or `os.remove`.
+
+## KOReader v2026.07.1: reading position in a rebuilt EPUB (2026-12-19)
+
+Read at the tag. The pinned submodules are koreader-base 6e4bc81a and crengine
+b32a88ff. `cr/` is crengine's `src`, `base/` is koreader-base, and every other
+path is in koreader/koreader. This is for Phase 7 (bundle mode).
+
+- **Position** is `last_xpointer` (`readerrolling.lua:203-212` restore, `:340`
+  save). `last_percent` is read only when there is no xpointer, and it is
+  deleted on every save (`:339`).
+- **The xpointer is `/body/DocFragment[N]/body/...`.** N is the 1-based index
+  among DocFragments (`cr/lvtinydom.cpp:11524-11537`, `toStringV2`
+  `:11541-11623`). The `[N]` is omitted when only one DocFragment exists
+  (`:11581-11596`). A step without an index resolves to the first match, so a
+  one-page book's xpointer resolves into DocFragment 1 of a larger book.
+- **One DocFragment per spine itemref, in spine order,** non-linear items
+  included (`cr/epubfmt.cpp:1810-1819, 1874-1910`). The source says itself
+  that inserting one shifts the index and invalidates xpointers (`:1902-1907`).
+- **No change detection.** `partial_md5_checksum` is computed when missing and
+  never compared (`readerui.lua:497-501`). The cr3 cache is keyed by name +
+  CRC32 + flags and just reparses (`cr/lvtinydom.cpp:18875-18902`). A still
+  valid xpointer is followed into whatever is now at that index. An invalid
+  one opens at the start (`base/cre.cpp:943, 971-974`).
+- **Annotations** (`annotations[].page/pos0/pos1`) load unvalidated
+  (`readerannotation.lua:112-157`). A shifted one highlights the new text, and
+  an unresolved one is not drawn (`base/cre.cpp:2595-2597`). No check that the
+  highlighted text still matches.
+- Other xpointers: `handmade_toc`, `handmade_flow_points`
+  (`readerhandmade.lua:23-32, 317-320`).
+- **Ids do not survive either.** Every id in an EPUB gets the prefix
+  `_doc_fragment_<i>` (`cr/epubfmt.cpp:1882-1887`).
+- **Sidecar writes.** `DocSettings:open(path)` plus `readSetting` /
+  `saveSetting` / `flush` (`docsettings.lua:221, 317-338`). In `hash` mode the
+  sidecar is keyed by the content's partial MD5 (`:118-141`), so any rebuild
+  orphans it. An open book's settings are held in memory and written on close
+  and autosave (`readerui.lua:844-872`, `readerview.lua:1281-1294`), which
+  overwrites any outside edit.

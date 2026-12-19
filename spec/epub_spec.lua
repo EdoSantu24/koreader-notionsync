@@ -467,3 +467,160 @@ describe("build_failures", function()
         assert_false(h.util.pathExists(path))
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- buildBook: several chapters in one book (Phase 7, bundle mode)
+--------------------------------------------------------------------------------
+
+describe("build_book", function()
+    local events
+
+    -- chapters: { { title, level, urls = {...}, toc = {...} }, ... }
+    local function setup(chapters, opts)
+        opts = opts or {}
+        h.archives = {}
+        h.archiver_fail_on = nil
+        h.archiver_write_valid = true
+        events = {}
+        local out_path = tmpdir .. "/build_book_test.epub"
+        os.remove(out_path)
+
+        local list = {}
+        for i, c in ipairs(chapters) do
+            list[i] = {
+                id = string.format("c%03d", i),
+                file = string.format("c%03d.xhtml", i),
+                title = c.title,
+                level = c.level,
+                load = function()
+                    events[#events + 1] = "load " .. i
+                    if c.cancel then return nil, "cancelled" end
+                    return c.urls or {}
+                end,
+                render = function(image_map)
+                    events[#events + 1] = "render " .. i
+                    local imgs = {}
+                    for _, url in ipairs(c.urls or {}) do imgs[#imgs + 1] = tostring(image_map[url]) end
+                    return "<?xml version=\"1.0\"?><html><body>" .. table.concat(imgs, " ")
+                        .. "</body></html>", { toc = c.toc or {} }
+                end,
+            }
+        end
+        local r = {}
+        r.ok, r.reason, r.info = Epub:buildBook {
+            title = "Book", page_id = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+            output_path = out_path, chapters = list,
+            fetch_image = opts.fetch_image or function(url)
+                events[#events + 1] = "fetch " .. url
+                return PNG, "image/png"
+            end,
+        }
+        r.writer = h.archives[1]
+        r.path = out_path
+        return r
+    end
+
+    local function entry(r, path)
+        local e = r.writer:entry(path)
+        return e and e.content
+    end
+
+    local KB = {
+        { title = "KB", level = 1 },
+        { title = "Start here", level = 2 },
+        { title = "Foundation", level = 2, toc = { { level = 1, text = "Intro", anchor = "h1" } } },
+        { title = "1.1", level = 3 },
+        { title = "Systems map", level = 2 },
+    }
+
+    it("writes_one_xhtml_per_chapter_in_spine_order", function()
+        local r = setup(KB)
+        assert_true(r.ok, tostring(r.reason))
+        local opf = entry(r, "OEBPS/content.opf")
+        local spine = {}
+        for idref in opf:match("<spine.-</spine>"):gmatch('idref="([^"]+)"') do spine[#spine + 1] = idref end
+        assert_eq(table.concat(spine, ","), "c001,c002,c003,c004,c005")
+        for i = 1, 5 do
+            assert_true(entry(r, string.format("OEBPS/c%03d.xhtml", i)) ~= nil)
+            assert_contains(opf, string.format('href="c%03d.xhtml"', i))
+        end
+        assert_contains(opf, '<reference type="text" title="Start" href="c001.xhtml"/>')
+        assert_eq(entry(r, "OEBPS/content.xhtml"), nil)
+    end)
+
+    it("nests_the_ncx_as_the_tree_and_keeps_headings", function()
+        local r = setup(KB)
+        local ncx = entry(r, "OEBPS/toc.ncx")
+        local ok, why = h.check_xml(ncx)
+        assert_true(ok, why)
+        -- Strip to a skeleton: "<" per navPoint opened, ">" per closed.
+        local shape = ncx:gsub("<navPoint[^>]*>", "("):gsub("</navPoint>", ")"):gsub("[^()]", "")
+        -- KB( Start() Foundation( Intro() 1.1() ) Systems() )
+        assert_eq(shape, "(()(()())())")
+        assert_contains(ncx, '<content src="c003.xhtml#h1"/>')
+        assert_contains(ncx, '<meta name="dtb:depth" content="3"/>')
+        local orders = {}
+        for n in ncx:gmatch('playOrder="(%d+)"') do orders[#orders + 1] = n end
+        assert_eq(table.concat(orders, ","), "1,2,3,4,5,6")
+    end)
+
+    -- Memory shape: a chapter is loaded, its images streamed and it is written
+    -- before the next chapter is loaded, and the OPF comes last.
+    it("handles_one_chapter_at_a_time", function()
+        local r = setup {
+            { title = "A", level = 1, urls = { "u1" } },
+            { title = "B", level = 2, urls = { "u2" } },
+        }
+        assert_eq(table.concat(events, ","), "load 1,fetch u1,render 1,load 2,fetch u2,render 2")
+        local paths = r.writer:entryPaths()
+        local at = {}
+        for i, p in ipairs(paths) do at[p] = i end
+        assert_true(at["OEBPS/c001.xhtml"] < at["OEBPS/images/img00002.png"],
+            "chapter 1 is written before chapter 2's images")
+        assert_true(at["OEBPS/content.opf"] == #paths, "the OPF is written last")
+    end)
+
+    it("numbers_images_across_the_book_and_reuses_one_seen_before", function()
+        local r = setup {
+            { title = "A", level = 1, urls = { "u1" } },
+            { title = "B", level = 2, urls = { "u1", "u2" } },
+        }
+        assert_eq(table.concat(events, ","), "load 1,fetch u1,render 1,load 2,fetch u2,render 2")
+        assert_eq(entry(r, "OEBPS/c002.xhtml"):match("<body>(.-)</body>"), "images/img00001.png images/img00002.png")
+        assert_eq(r.info.images_embedded, 2)
+    end)
+
+    it("fails_the_whole_book_when_a_chapter_cannot_load", function()
+        local r = setup {
+            { title = "A", level = 1 },
+            { title = "B", level = 2, cancel = true },
+        }
+        assert_false(r.ok)
+        assert_eq(r.reason, "cancelled")
+        assert_false(h.util.pathExists(r.path .. ".part"))
+    end)
+
+    -- The one-page book must not change because books exist.
+    it("leaves_a_one_page_book_as_it_was", function()
+        h.archives = {}
+        local out_path = tmpdir .. "/build_one_page.epub"
+        local ok = Epub:build {
+            title = "Page", page_id = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d", output_path = out_path,
+            image_urls = {}, fetch_image = function() end,
+            render = function() return "<html/>", { toc = { { level = 1, text = "H", anchor = "h1" } } } end,
+        }
+        assert_true(ok)
+        local w = h.archives[1]
+        assert_eq(table.concat(w:entryPaths(), ","),
+            "mimetype,META-INF/container.xml,OEBPS/style.css,OEBPS/content.xhtml,OEBPS/toc.ncx,OEBPS/content.opf")
+        local opf = w:entry("OEBPS/content.opf").content
+        assert_contains(opf, '  <manifest>\n    <item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>\n'
+            .. '    <item id="css" href="style.css" media-type="text/css"/>\n')
+        assert_contains(opf, '  <spine toc="ncx">\n    <itemref idref="content"/>\n  </spine>\n')
+        assert_contains(opf, '<reference type="text" title="Start" href="content.xhtml"/>')
+        local ncx = w:entry("OEBPS/toc.ncx").content
+        assert_contains(ncx, '<meta name="dtb:depth" content="2"/>')
+        assert_contains(ncx, '<navPoint id="nav0" playOrder="1"><navLabel><text>Page</text></navLabel>'
+            .. '<content src="content.xhtml"/></navPoint>\n<navPoint id="nav2" playOrder="2">')
+    end)
+end)

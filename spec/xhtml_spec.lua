@@ -824,3 +824,122 @@ describe("wellformed", function()
         assert_true((h.check_xml("<p>a &amp; b</p>")))
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- in-book links (bundle mode, D18)
+--------------------------------------------------------------------------------
+
+describe("book_links", function()
+    local FOUND = "1a2b3c4d-0000-0000-0000-00000000f00d"
+    local FOUND_KEY = "1a2b3c4d00000000000000000000f00d"
+    local OTHER = "99999999000000000000000000000000"
+
+    local function links()
+        return { [FOUND_KEY] = { href = "c003.xhtml", title = "Foundation & co" } }
+    end
+
+    local function in_book(blocks)
+        local ctx = X.newContext(nil, nil, links())
+        return X.renderBlocks(blocks, ctx, 0), ctx
+    end
+
+    local function mention(id, text)
+        return { { type = "mention", plain_text = text, href = "https://www.notion.so/" .. id:gsub("-", ""),
+            mention = { type = "page", page = { id = id } } } }
+    end
+
+    it("a_child_page_in_the_book_is_a_link_to_its_chapter", function()
+        local b = block("child_page", { title = "Foundation" })
+        b.id = FOUND
+        local out = in_book({ b })
+        assert_contains(out, '<p><a href="c003.xhtml">-&gt; Foundation &amp; co</a></p>')
+    end)
+
+    it("a_child_page_outside_the_book_keeps_its_placeholder", function()
+        local out = in_book({ block("child_page", { title = "Left out" }) })
+        assert_contains(out, "[sub-page: Left out]")
+    end)
+
+    it("link_to_page_in_the_book_is_a_link", function()
+        local out = in_book({ block("link_to_page", { type = "page_id", page_id = FOUND }) })
+        assert_contains(out, '<a href="c003.xhtml">-&gt; Foundation &amp; co</a>')
+    end)
+
+    it("link_to_page_outside_the_book_stays_a_placeholder", function()
+        local out = in_book({ block("link_to_page", { type = "page_id", page_id = OTHER }) })
+        assert_contains(out, "[link_to_page]")
+        assert_not_contains(out, "<a ")
+    end)
+
+    it("a_page_mention_in_the_book_links_to_its_chapter", function()
+        local out = in_book({ block("paragraph", { rich_text = mention(FOUND, "Foundation") }) })
+        assert_contains(out, '<a href="c003.xhtml">Foundation</a>')
+        assert_not_contains(out, "notion.so")
+    end)
+
+    it("a_page_mention_outside_the_book_keeps_its_notion_link", function()
+        local out = in_book({ block("paragraph", { rich_text = mention(OTHER, "Elsewhere") }) })
+        assert_contains(out, 'href="https://www.notion.so/' .. OTHER .. '"')
+    end)
+
+    it("an_inline_link_to_a_chapter_by_url_becomes_in_book", function()
+        for _, href in ipairs {
+            "/" .. FOUND_KEY,
+            "/" .. FOUND_KEY .. "#abc123",
+            "https://www.notion.so/Foundation-" .. FOUND_KEY,
+            "https://www.notion.so/workspace/Foundation-" .. FOUND_KEY .. "?pvs=4",
+            "https://team.notion.site/Foundation-" .. FOUND_KEY,
+            -- What the API returned on the device (2026-12-19).
+            "https://app.notion.com/p/" .. FOUND_KEY,
+        } do
+            local out = in_book({ block("paragraph", { rich_text = rt("see", nil, href) }) })
+            assert_contains(out, '<a href="c003.xhtml">see</a>', href)
+        end
+    end)
+
+    it("an_outside_or_external_link_is_untouched", function()
+        for _, href in ipairs {
+            "https://example.com/" .. FOUND_KEY,
+            "/" .. OTHER,
+            "https://www.notion.so/Other-" .. OTHER,
+        } do
+            local out = in_book({ block("paragraph", { rich_text = rt("x", nil, href) }) })
+            assert_contains(out, 'href="' .. X.escapeAttr(href) .. '"', href)
+        end
+    end)
+
+    -- A one-page book has no links table, so nothing about it changes.
+    it("a_one_page_book_renders_exactly_as_before", function()
+        local b = block("child_page", { title = "Foundation" })
+        b.id = FOUND
+        local blocks = {
+            b,
+            block("link_to_page", { type = "page_id", page_id = FOUND }),
+            block("paragraph", { rich_text = mention(FOUND, "Foundation") }),
+        }
+        local out = render(blocks)
+        assert_contains(out, "[sub-page: Foundation]")
+        assert_contains(out, "[link_to_page]")
+        assert_contains(out, 'href="https://www.notion.so/' .. FOUND_KEY .. '"')
+        assert_not_contains(out, "c003.xhtml")
+    end)
+
+    it("a_notice_renders_as_a_visible_placeholder", function()
+        local doc, ctx = X.renderPage { title = "T", blocks = {}, notice = "could not be fetched" }
+        assert_contains(doc, '<p class="ns-placeholder">[could not be fetched]</p>')
+        assert_eq(ctx.placeholders, 1)
+        local ok, why = h.check_xml(doc)
+        assert_true(ok, why)
+    end)
+
+    it("linked_output_is_well_formed", function()
+        local b = block("child_page", { title = "Foundation" })
+        b.id = FOUND
+        local doc = X.renderPage {
+            title = "T", links = links(),
+            blocks = { b, block("paragraph", { rich_text = mention(FOUND, "F <&>") }) },
+        }
+        local ok, why = h.check_xml(doc)
+        assert_true(ok, why)
+    end)
+end)

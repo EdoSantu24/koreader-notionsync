@@ -327,6 +327,41 @@ function DocSettings.updateLocation(doc_path, new_doc_path, copy)
     end
 end
 
+-- DocSettings:open(doc_path) is COLON-called (docsettings.lua:221 at
+-- v2026.07.1) and always returns a settings object, reading an empty one when
+-- the book has no sidecar. Like the real one, it reads a copy: changes reach
+-- the sidecar only on flush(). Sidecars live in M.sidecars[doc_path] as plain
+-- tables, and every flush is recorded in M.sidecar_flushes.
+M.sidecars = {}
+M.sidecar_flushes = {}
+local function deep_copy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = deep_copy(x) end
+    return out
+end
+function DocSettings.open(self, doc_path)
+    assert(self == DocSettings, "DocSettings:open is colon-called")
+    assert(type(doc_path) == "string", "DocSettings:open takes the book's path")
+    local data = deep_copy(M.sidecars[doc_path] or {})
+    local settings = {}
+    function settings.readSetting(this, key, default)
+        assert(this == settings, "readSetting is colon-called")
+        if data[key] == nil and default ~= nil then data[key] = default end
+        return data[key]
+    end
+    function settings.saveSetting(this, key, value)
+        assert(this == settings, "saveSetting is colon-called")
+        data[key] = value
+    end
+    function settings.flush(this)
+        assert(this == settings, "flush is colon-called")
+        M.sidecars[doc_path] = deep_copy(data)
+        M.sidecar_flushes[#M.sidecar_flushes + 1] = doc_path
+    end
+    return settings
+end
+
 -- Singleton, keyed by realpath like the real one (addItem realpaths). An
 -- unknown file is ignored.
 local ReadHistory = { hist = {} }
@@ -380,6 +415,8 @@ function M.reset_books()
     M.fake_content = {}
     M.made_paths = {}
     DocSettings.calls = {}
+    M.sidecars = {}
+    M.sidecar_flushes = {}
     ReadHistory.hist = {}
     ReadCollection.coll = { favorites = {} }
     reader_settings.data = {}
@@ -885,7 +922,7 @@ M.PLUGIN_DIR = PLUGIN_DIR
 
 -- Every non-vendored plugin module, for the syntax check.
 M.PLUGIN_MODULES = {
-    "_meta", "api", "blocktree", "epub", "imagemanager", "main", "pagetree", "relocate",
+    "_meta", "api", "blocktree", "bundle", "epub", "imagemanager", "main", "pagetree", "relocate",
     "storage", "xhtml",
 }
 
