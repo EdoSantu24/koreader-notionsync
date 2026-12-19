@@ -262,6 +262,9 @@ Evidence and method in `docs/notion-api-facts.md`.
   only the root was rebuilt (its references changed). Re-ticked: 18 nodes in
   15 requests, `excluded` dropped from the settings, only the root rebuilt,
   nothing moved or re-downloaded. `crash.log` clean for both runs.
+  Reviewed in Antigravity (PR #20): 5 findings, all fixed after the device
+  test (`== true` everywhere, stricter widget stubs, a two-step re-include
+  spec, the current page name in the header, the listing cap logged).
 - ButtonDialog scrolling (PR #18 Q1): v2026.07.1 wraps a dialog taller than the
   screen in a ScrollableContainer, and the pickers now keep the scroll offset
   across a redraw. Still not exercised on device with a list that long.
