@@ -122,7 +122,13 @@ function PageTree.listChildren(api, block_id, request)
   if not request then
     local made = 0
     request = function(fn)
-      if made >= PageTree.LIST_REQUEST_CAP then return nil, "too many subpages" end
+      -- Every block on the page is paginated, not only subpages, so a very
+      -- long page hits this with few subpages: logged, as collectAll's cap is.
+      if made >= PageTree.LIST_REQUEST_CAP then
+        logger.warn("NotionPageTree: listing stopped at", PageTree.LIST_REQUEST_CAP,
+          "requests for", tostring(block_id))
+        return nil, "too many blocks to list"
+      end
       made = made + 1
       local ok, res = fn()
       if not ok then return nil, tostring(res), true end
@@ -195,10 +201,12 @@ function PageTree.walk(api, storage, root_id, opts)
   local budget = opts.request_budget or PageTree.DEFAULT_REQUEST_BUDGET
   local max_path = opts.max_path_bytes or PageTree.MAX_PATH_BYTES
   -- Keyed normalised, so an id hand-edited into the settings file undashed or
-  -- in upper case still matches the dashed id on the child_page block.
+  -- in upper case still matches the dashed id on the child_page block. Only
+  -- `true` excludes, as in the picker: a hand-edited "false" or 1 must not
+  -- leave out a page the picker shows as ticked.
   local excluded = {}
   for id, on in pairs(type(opts.excluded) == "table" and opts.excluded or {}) do
-    if on then excluded[id_key(id)] = true end
+    if on == true then excluded[id_key(id)] = true end
   end
 
   local meta = {

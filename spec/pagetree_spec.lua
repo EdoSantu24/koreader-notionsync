@@ -363,6 +363,16 @@ describe("pagetree_exclusions", function()
         local nodes = PageTree.walk(kb_api(), S, "root", { excluded = { start = false } })
         assert_true(by_id(nodes).start ~= nil)
     end)
+
+    -- PR #20 review F1: nor does any other truthy value, as in the picker,
+    -- which would otherwise show the page ticked while the sync left it out.
+    it("does_not_exclude_a_non_boolean_value", function()
+        local nodes, meta = PageTree.walk(kb_api(), S, "root",
+            { excluded = { start = "false", concepts = 1 } })
+        assert_true(by_id(nodes).start ~= nil)
+        assert_true(by_id(nodes).concepts ~= nil)
+        assert_eq(#meta.excluded, 0)
+    end)
 end)
 
 describe("pagetree_list_children", function()
@@ -399,10 +409,14 @@ describe("pagetree_list_children", function()
                 return true, { results = {}, has_more = true, next_cursor = "c" .. self.n }
             end,
         }
+        h.logger.reset()
         local kids, reason = PageTree.listChildren(api, "p")
         assert_eq(kids, nil)
         assert_contains(reason, "too many")
         assert_eq(api.n, PageTree.LIST_REQUEST_CAP)
+        -- PR #20 review F5: the picker shows only the reason; crash.log says which page.
+        assert_true(h.logger.logged("warn", "listing stopped at"), "the cap is logged")
+        assert_true(h.logger.logged("warn", "for p"), "with the page id")
     end)
 end)
 

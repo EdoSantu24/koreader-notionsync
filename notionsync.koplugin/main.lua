@@ -446,8 +446,8 @@ local function replace_dialog(old, new)
 end
 
 -- D4 `excluded` sets, compared normalised: one edited by hand may hold an id
--- undashed or in upper case. A value other than true (false, from a hand edit)
--- does not exclude, as in collectSources.
+-- undashed or in upper case. Only `true` excludes, as in PageTree.walk and
+-- syncTree: a hand-edited false, "false" or 1 leaves the page included.
 local function is_excluded(set, id)
   local key = id_key(id)
   for k, on in pairs(type(set) == "table" and set or {}) do
@@ -484,9 +484,9 @@ end
 --   selected = the current selection; entries are copied whole, so a page
 --              keeps its `excluded` set across a re-save,
 --   on_save  = function(selection) end,
---   open     = function(entry, back) end, optional: a ticked row gets a
---              button that calls it with its selection entry; `back` redraws
---              this list,
+--   open     = function(entry, back, title) end, optional: a ticked row gets
+--              a button that calls it with its selection entry and current
+--              title (nil for a "not found" row); `back` redraws this list,
 --   open_label = function(entry) -> text, for that button,
 -- }
 --
@@ -570,7 +570,9 @@ function NotionSync:showToggleList(spec)
         row[2] = {
           text = spec.open_label(entry),
           width = open_width,
-          callback = function() spec.open(entry, show) end,
+          -- The row's current title, not the one saved with the selection:
+          -- the page may have been renamed in Notion since.
+          callback = function() spec.open(entry, show, item.name) end,
         }
       end
       buttons[#buttons + 1] = row
@@ -778,8 +780,10 @@ function NotionSync:showPageSelector()
       selected = self.selected_pages,
       -- D4: a ticked page's subpages can be left out; Save stores them as its
       -- `excluded` set.
-      open = function(entry, back)
-        local name = type(entry.name) == "string" and entry.name ~= "" and entry.name
+      -- `title` is nil for a "(not found)" row, which has only the saved name.
+      open = function(entry, back, title)
+        local name = type(title) == "string" and title ~= "" and title
+          or type(entry.name) == "string" and entry.name ~= "" and entry.name
           or tostring(entry.id)
         self:showSubpages(entry, entry.id, name, back)
       end,
@@ -1419,7 +1423,7 @@ function NotionSync:syncTree(run, source)
   -- if a database inside was not read in full.
   local excluded_ids = {}
   for id, on in pairs(source.excluded or {}) do
-    if on then excluded_ids[id_key(id)] = true end
+    if on == true then excluded_ids[id_key(id)] = true end
   end
   run.trees[id_key(root_id)] = {
     complete = meta.complete,

@@ -114,13 +114,17 @@ M.made_paths = {}
 -- desktop builds. Defaults to the Kindle value because that is the target device;
 -- tests set M.device.home_dir directly to exercise the other branches.
 -- screen: KOReader's Device.screen, here a Kindle Colorsoft's portrait size.
-M.device = {
-    home_dir = "/mnt/us",
-    screen = {
-        getWidth = function() return 1264 end,
-        getHeight = function() return 1680 end,
-    },
-}
+-- Its methods are colon-called (Screen:getWidth()), and so are these.
+local screen = {}
+function screen.getWidth(self)
+    assert(self == screen, "Screen:getWidth is colon-called")
+    return 1264
+end
+function screen.getHeight(self)
+    assert(self == screen, "Screen:getHeight is colon-called")
+    return 1680
+end
+M.device = { home_dir = "/mnt/us", screen = screen }
 
 --------------------------------------------------------------------------------
 -- lfs: no real luafilesystem available locally, so this is a programmable fake.
@@ -624,11 +628,22 @@ local WIDGET_EXTRAS = {
         onShowKeyboard = function() end,
         onCloseKeyboard = function() end,
     },
-    -- v2026.07.1: nil / a no-op unless the dialog is taller than the screen and
-    -- scrolls, which a stub never is.
+    -- v2026.07.1: nil unless the dialog is taller than the screen and scrolls.
+    -- A test scrolls one with setScrolledOffset. Colon-called, and the offset
+    -- must be nil or a { x, y } point: ScrollableContainer indexes .x and .y.
     ["ui/widget/buttondialog"] = {
-        getScrolledOffset = function() return nil end,
-        setScrolledOffset = function() end,
+        getScrolledOffset = function(self)
+            assert(type(self) == "table" and self.is_stub_widget,
+                "ButtonDialog:getScrolledOffset is colon-called")
+            return self._scroll_offset
+        end,
+        setScrolledOffset = function(self, offset)
+            assert(type(self) == "table" and self.is_stub_widget,
+                "ButtonDialog:setScrolledOffset is colon-called")
+            assert(offset == nil or (type(offset) == "table" and offset.x ~= nil and offset.y ~= nil),
+                "setScrolledOffset expects nil or a { x, y } point")
+            self._scroll_offset = offset
+        end,
     },
 }
 

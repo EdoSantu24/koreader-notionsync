@@ -1727,6 +1727,34 @@ describe("subpage_picker", function()
         assert_eq(table.concat(listed, ","), "kb,p2")
     end)
 
+    -- PR #20 review F2: a long list scrolls, and a redraw after a toggle or a
+    -- Back must not jump to the top.
+    it("keeps_the_scroll_position_across_redraws", function()
+        local where = { x = 0, y = 300 }
+        open({ { id = "kb", name = "KB" } }, KIDS)
+        dialog():setScrolledOffset(where)
+        tap("Other")
+        assert_eq(dialog():getScrolledOffset(), where, "root list, after a toggle")
+        open_subpages("KB")
+        assert_eq(dialog():getScrolledOffset(), nil, "a new list starts at the top")
+        local deeper = { x = 0, y = 120 }
+        dialog():setScrolledOffset(deeper)
+        tap("Start here")
+        assert_eq(dialog():getScrolledOffset(), deeper, "subpage list, after a toggle")
+        back()
+        assert_eq(dialog().title, "Select Pages")
+        assert_eq(dialog():getScrolledOffset(), where, "root list, after Back")
+    end)
+
+    -- PR #20 review F1: only true excludes, in the picker as in the walk.
+    it("shows_a_non_true_value_as_included", function()
+        open({ { id = "kb", name = "KB", excluded = { p1 = false, p2 = "false" } } }, KIDS)
+        assert_eq(row("KB")[2].text, "Subpages ›")
+        open_subpages("KB")
+        assert_eq(row("Start here")[1].text, "✓ Start here")
+        assert_eq(row("Foundation")[1].text, "✓ Foundation")
+    end)
+
     -- Its whole subtree is out already.
     it("an_excluded_child_cannot_be_opened", function()
         open({ { id = "kb", name = "KB", excluded = { p2 = true } } }, KIDS)
@@ -1763,6 +1791,18 @@ describe("subpage_picker", function()
         assert_true(saved.selected_pages[1].excluded.p1)
     end)
 
+    -- PR #20 review F4: the header names the page as the row shows it now,
+    -- not as it was saved; a "(not found)" row falls back to the saved name.
+    it("titles_the_list_with_the_current_page_name", function()
+        local kids = { kb = KIDS.kb, gone = { page_block("g1", "Still there", false) } }
+        open({ { id = "kb", name = "Old name" }, { id = "gone", name = "Gone" } }, kids)
+        open_subpages("KB")
+        assert_eq(dialog().title, "Subpages of KB")
+        back()
+        open_subpages("Gone (not found)")
+        assert_eq(dialog().title, "Subpages of Gone")
+    end)
+
     it("reports_a_failed_listing", function()
         open({ { id = "kb", name = "KB" } }, KIDS, { kb = "rate_limited" })
         open_subpages("KB")
@@ -1787,8 +1827,13 @@ describe("sync_exclusions", function()
                 p1 = "KB/01_Start_here.epub",
                 p2 = "KB/02_Foundation/00_Foundation.epub",
                 p3 = "KB/02_Foundation/01_Child.epub",
+                -- After the gap: would become 02_Concepts if excluding renumbered.
+                r1 = "KB/03_Concepts/Row_one.epub",
             })
         assert_eq(count(world.listed, "p2"), 0, "no request for the excluded subtree")
+        assert_eq(by_id.r1.dir, "KB/03_Concepts")
+        assert_eq(storage.pages.r1.path, "KB/03_Concepts/Row_one.epub")
+        assert_true(has "KB/03_Concepts/Row_one.epub")
         assert_eq(by_id.p2, nil)
         assert_eq(by_id.p3, nil)
         assert_eq(stats.excluded, 1)
@@ -1798,6 +1843,17 @@ describe("sync_exclusions", function()
         assert_true(has "KB/02_Foundation/01_Child.epub")
         assert_true(storage.pages.p3 ~= nil, "its record is kept")
         assert_eq(stats.moved, 0)
+    end)
+
+    -- PR #20 review F1: a non-true value excludes nothing, so its subtree is
+    -- walked and its books are not shielded from the orphan check.
+    it("a_non_true_value_excludes_nothing", function()
+        local world = kb_world()
+        local _, by_id, stats = sync(world,
+            { pages = { { id = "kb", name = "KB", excluded = { p2 = "false" } } } })
+        assert_true(by_id.p2 ~= nil)
+        assert_eq(count(world.listed, "p2"), 1)
+        assert_eq(stats.excluded, 0)
     end)
 
     -- An id hand-edited undashed excludes in the sync too.
@@ -1812,8 +1868,10 @@ describe("sync_exclusions", function()
         assert_eq(stats.excluded, 1)
     end)
 
-    -- Re-including brings it back at the same numbered path: excluding left a
-    -- gap, so nothing was renumbered either way.
+    -- Excluding and then re-including, over the same books and sync state:
+    -- excluding leaves a gap, so neither sync renumbers (renames) anything.
+    -- p1 is the first child, so every later sibling would shift if it did.
+    -- PR #20 review F3: both transitions, end to end.
     it("reincluding_restores_the_same_paths_without_renames", function()
         local books = {
             p1 = "KB/01_Start_here.epub",
@@ -1821,11 +1879,47 @@ describe("sync_exclusions", function()
             p3 = "KB/02_Foundation/01_Child.epub",
             r1 = "KB/03_Concepts/Row_one.epub",
         }
-        local _, by_id, stats, text = sync_books(kb_world(), KB, books)
-        assert_eq(stats.moved, 0)
-        assert_not_contains(text, "renamed or moved")
-        assert_eq(by_id.p2.dir .. "/" .. by_id.p2.filename, books.p2)
-        assert_eq(by_id.p3.dir .. "/" .. by_id.p3.filename, books.p3)
-        assert_eq(by_id.p1.dir .. "/" .. by_id.p1.filename, books.p1)
+        local restore = h.reset_books()
+        local ok, err = pcall(function()
+            h.fake_fs[NS] = "directory"
+            for _, rel in pairs(books) do
+                h.fake_file(at(rel))
+                local _, sidecar = h.sidecar(at(rel))
+                h.fake_file(sidecar)
+            end
+            local records = {}
+            for id, rel in pairs(books) do
+                records[id] = { last_edited = EDITED, path = rel, root = "kb" }
+            end
+            local function carry(world)
+                world.setup = function(storage) storage.pages = records end
+                return world
+            end
+
+            local out = carry(kb_world())
+            local _, by_id, stats, text = sync(out,
+                { pages = { { id = "kb", name = "KB", excluded = { p1 = true } } } })
+            assert_eq(by_id.p1, nil)
+            assert_eq(stats.excluded, 1)
+            assert_eq(stats.moved, 0)
+            assert_not_contains(text, "no longer in Notion")
+            assert_eq(by_id.p2.dir .. "/" .. by_id.p2.filename, books.p2)
+            assert_eq(by_id.r1.dir, "KB/03_Concepts")
+            records = out.syncer.storage.pages
+
+            _, by_id, stats, text = sync(carry(kb_world()), KB)
+            assert_eq(stats.moved, 0)
+            assert_not_contains(text, "renamed or moved")
+            for _, id in ipairs({ "p1", "p2", "p3" }) do
+                assert_eq(by_id[id].dir .. "/" .. by_id[id].filename, books[id])
+            end
+            assert_eq(by_id.r1.dir, "KB/03_Concepts")
+            for id, rel in pairs(books) do
+                assert_eq(records[id].path, rel)
+                assert_true(has(rel), rel .. " still on the device")
+            end
+        end)
+        restore()
+        if not ok then error(err, 0) end
     end)
 end)
