@@ -189,8 +189,81 @@ function NotionStorage:migrateLegacyIds()
     return pages
 end
 
+-- D22: Notion rounds last_edited_time down to the minute
+-- (notion-api-facts.md). A page whose content was fetched less than a minute
+-- after that rounded time can be edited again within the same minute without
+-- the timestamp moving, and the edit would never be noticed. Its record gets
+-- `recheck`, and the next sync fetches it again. The window is that minute
+-- plus a minute of slack for the device's clock.
+NotionStorage.RECHECK_WINDOW = 120
+-- A device clock further behind Notion's than this is taken as wrong (an
+-- unset clock) rather than as a fetch made before the edit: rechecking on
+-- it would rebuild every recently edited page on every sync.
+NotionStorage.CLOCK_SLACK = 60
+
+-- Days from 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's
+-- days_from_civil). os.time would read the fields as local time.
+local function days_from_civil(y, m, d)
+    if m <= 2 then y = y - 1 end
+    local era = math.floor(y / 400)
+    local yoe = y - era * 400
+    local doy = math.floor((153 * ((m + 9) % 12) + 2) / 5) + d - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+end
+
+-- Seconds since the epoch for an ISO 8601 timestamp as Notion writes it
+-- (`2026-12-08T10:15:00.000Z`, or with a `+hh:mm` offset), nil for anything
+-- else. Only for D22's window: change detection compares the strings.
+function NotionStorage.editTime(iso)
+    if type(iso) ~= "string" then return nil end
+    local y, mo, d, hh, mi, ss, rest =
+        iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
+    if not y then return nil end
+    -- Fractional seconds: a dot, then at least one digit.
+    if rest:sub(1, 1) == "." then
+        rest = rest:match("^%.%d+(.*)$")
+        if not rest then return nil end
+    end
+    local offset
+    if rest == "Z" then
+        offset = 0
+    else
+        local sign, oh, om = rest:match("^([%+%-])(%d%d):(%d%d)$")
+        if not sign then return nil end
+        oh, om = tonumber(oh), tonumber(om)
+        if oh > 23 or om > 59 then return nil end
+        offset = (oh * 3600 + om * 60) * (sign == "-" and -1 or 1)
+    end
+    y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
+    hh, mi, ss = tonumber(hh), tonumber(mi), tonumber(ss)
+    if mo < 1 or mo > 12 or d < 1 or d > 31 or hh > 23 or mi > 59 or ss > 60 then
+        return nil
+    end
+    return days_from_civil(y, mo, d) * 86400 + hh * 3600 + mi * 60 + ss - offset
+end
+
+-- Whether a fetch that started at `fetch_started` (os.time, taken before the
+-- first request) may have missed an edit made in the same minute as
+-- `edited`. `edited` is a timestamp, or for a bundle the list of its
+-- members' timestamps.
+function NotionStorage.needsRecheck(edited, fetch_started)
+    if type(fetch_started) ~= "number" then return false end
+    local list = type(edited) == "table" and edited or { edited }
+    -- pairs, not ipairs: a member with no timestamp leaves a hole, and
+    -- ipairs would stop there and never see the members after it.
+    for _, iso in pairs(list) do
+        local at = NotionStorage.editTime(iso)
+        if at and fetch_started >= at - NotionStorage.CLOCK_SLACK
+            and fetch_started < at + NotionStorage.RECHECK_WINDOW then
+            return true
+        end
+    end
+    return false
+end
+
 -- Returns should_sync, reason -- one of new, missing, edited, relinked,
--- unchanged, adopted.
+-- recheck, unchanged, adopted.
 --
 -- The timestamp comparison is exact string equality, deliberately: Notion returns
 -- a canonical ISO 8601 form, so there is nothing to gain from parsing it and no
@@ -235,6 +308,11 @@ function NotionStorage:shouldSync(page_id, last_edited, filename, dir, refs)
     if record.refs ~= refs then
         return true, "relinked"
     end
+    -- D22: fetched within 2 minutes after its edit time. Fetched again; a
+    -- fetch that starts after that window settles it.
+    if record.recheck then
+        return true, "recheck"
+    end
     return false, "unchanged"
 end
 
@@ -245,13 +323,16 @@ end
 -- one tree. `refs` is the signature shouldSync compares. `chapters` (bundle
 -- mode only) is the book's chapter ids in spine order, which the next rebuild
 -- needs to move KOReader's saved positions to their chapters (D20).
-function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root, refs, chapters)
+-- `recheck` (needsRecheck, D22) makes the next sync fetch the page again.
+function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root, refs, chapters,
+                                    recheck)
     self.pages[page_id] = {
         last_edited = last_edited,
         path = self:relativePath(filename, dir),
         root = root,
         refs = refs,
         chapters = chapters,
+        recheck = recheck or nil,
         synced_at = os.time(),
     }
     self.state_dirty = true

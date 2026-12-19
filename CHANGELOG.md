@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A Notion **table of contents** block now lists the page's headings as links,
+  instead of showing `[table_of_contents]`.
+- An edit made in the same minute a sync read the page is no longer missed.
+  Notion's edit times are rounded down to the minute, so the timestamp did not
+  move; such a page is now fetched once more on the next sync.
+- KOReader no longer logs "name in _meta.lua, is deprecated" on every start.
+
 - The Notion token is no longer displayed in clear text when you open **Set Notion
   Token**. It is an account credential with read access to every database shared
   with the integration, and it was rendered in full on a screen that tends to be
@@ -89,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known limitation
 
+- Mermaid diagrams are shown as their code, labelled "Mermaid diagram (shown
+  as code)": the Notion API returns them only as code, and KOReader cannot draw
+  them.
 - Image downloads still pause without repainting when a transient network error
   forces a retry (up to 3s per image). This is the same blocking-sleep pattern,
   in `imagemanager.lua`, and it is not addressed here.

@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-6 done.** **Phase 7 (bundle mode) done 2026-12-19** (D14-D21, PR #21). D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-6 done.** **Phase 7 (bundle mode) done 2026-12-19** (D14-D21, PR #21). Pre-release fixes (D22-D23) done in code 2026-12-19, device check pending. D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -450,8 +450,6 @@ Not exercised on the device:
 Known limits:
 - Turning bundle mode off rebuilds the head as one page, and positions saved
   in its later chapters then open at the start of the book (no remap back).
-- The `[table_of_contents]` placeholder is pre-existing and also appears in
-  per-page books.
 - The picker's "N book(s)" counts ticked pages, including one ticked inside
   another book (where it has no effect). Such a page shows "(inside the book
   of ...)" and can be unticked there. Ids ticked under a page that is later
@@ -472,6 +470,24 @@ Reviewed in Antigravity (PR #21): 9 findings, all fixed.
 - New `syncBundle_output` specs drive the real `buildBook` with images and
   progress.
 
+### Pre-release fixes -- DONE 2026-12-19 (code; device check pending)
+
+Before tagging the release that carries Phases 1-7:
+- A Notion `table_of_contents` block lists the page's headings as in-page
+  links (was a `[table_of_contents]` placeholder). `xhtml.lua` emits a marker
+  that `renderPage` replaces once all headings are known.
+- Minute rounding (D22): `recheck` in the record, reason `recheck`.
+- `_meta.lua` no longer sets `name`: KOReader v2026.07.1 names a plugin after
+  its folder and warned about it on every start (PluginLoader, commit
+  eb6fb1d). v2024.11 falls back to `main.lua`'s `name`, the same value.
+- Mermaid stays code, labelled (D23).
+Acceptance on the device: a page with a table of contents shows the links
+and they jump. Editing a page and syncing right away marks it for a recheck;
+a sync started at least 2 minutes after the edit minute rebuilds it and
+settles it, and a sync after that rebuilds nothing. (Syncs started within
+those 2 minutes keep rebuilding it, by design.) `crash.log` has no
+`_meta.lua` warning after a restart.
+
 ### Deferred
 - **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one
   appears in a synced tree.
@@ -482,9 +498,8 @@ Reviewed in Antigravity (PR #21): 9 findings, all fixed.
   pagination of long pages (measured: 14 for the 10-page knowledge base, ~5 s
   at Notion's ~3 req/s). No shortcut is safe (Phase 0B); acceptable at this
   size, and the per-tree budget bounds the worst case.
-- **Minute-rounded timestamps (pre-existing, also affects database sync).** An
-  edit made in the same minute a sync read the page is missed until the page is
-  edited again. Out of scope for this feature; worth its own fix.
+- **Minute-rounded timestamps.** Fixed by D22 (pre-release fixes): a page
+  fetched within 2 minutes after its edit time is fetched again next sync.
 - **Reading progress.** Every path change is a potential loss of highlights and
   position. This is why D2's cost is paid in Phase 5 before release.
 - **FAT32 path length.** Handled in Phase 2. FAT32 limits only each name; the

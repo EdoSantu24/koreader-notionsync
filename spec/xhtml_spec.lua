@@ -943,3 +943,154 @@ describe("book_links", function()
         assert_true(ok, why)
     end)
 end)
+
+--------------------------------------------------------------------------------
+-- table of contents, Mermaid (pre-release fixes)
+--------------------------------------------------------------------------------
+
+describe("table_of_contents", function()
+    local function page(blocks)
+        return X.renderPage { title = "T", blocks = blocks }
+    end
+
+    -- It used to be a bare "[table_of_contents]" placeholder.
+    it("lists_the_pages_headings_as_links", function()
+        local doc, ctx = page {
+            block("table_of_contents", { color = "default" }),
+            block("heading_1", { rich_text = rt("One") }),
+            block("paragraph", { rich_text = rt("text") }),
+            block("heading_2", { rich_text = rt("Two & more") }),
+            block("heading_3", { rich_text = rt("Three") }),
+        }
+        assert_not_contains(doc, "[table_of_contents]")
+        assert_eq(ctx.placeholders, 0)
+        assert_contains(doc, '<div class="ns-toc">')
+        assert_contains(doc, '<p class="ns-toc-1"><a href="#h1">One</a></p>')
+        assert_contains(doc, '<p class="ns-toc-2"><a href="#h2">Two &amp; more</a></p>')
+        assert_contains(doc, '<p class="ns-toc-3"><a href="#h3">Three</a></p>')
+        -- Where the block was, before the headings.
+        assert_true(doc:find("ns-toc", 1, true) < doc:find('<h1 id="h1">', 1, true))
+        local ok, err = h.check_xml(doc)
+        assert_true(ok, tostring(err))
+    end)
+
+    it("finds_headings_nested_in_other_blocks", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("toggle", { rich_text = rt("Fold") }, { has_children = true, children = {
+                block("heading_2", { rich_text = rt("Inside") }),
+            } }),
+        }
+        assert_contains(doc, '<a href="#h1">Inside</a>')
+    end)
+
+    it("a_page_without_headings_shows_nothing", function()
+        local doc, ctx = page {
+            block("table_of_contents", {}),
+            block("paragraph", { rich_text = rt("text") }),
+        }
+        assert_not_contains(doc, "ns-toc")
+        assert_not_contains(doc, "<!--")
+        assert_eq(ctx.placeholders, 0)
+    end)
+
+    -- PR #22 review F4: a heading of spaces only has nothing to link.
+    it("a_blank_heading_is_left_out", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("heading_1", { rich_text = rt("   ") }),
+            block("heading_1", { rich_text = rt("Real") }),
+        }
+        assert_not_contains(doc, '<a href="#h1">')
+        assert_contains(doc, '<a href="#h2">Real</a>')
+    end)
+
+    -- PR #22 review F2.
+    it("a_percent_sign_in_a_heading_and_two_toc_blocks", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("heading_1", { rich_text = rt("50% done (%1)") }),
+            block("table_of_contents", {}),
+        }
+        local _, count = doc:gsub('<div class="ns%-toc">', "")
+        assert_eq(count, 2)
+        assert_contains(doc, '<a href="#h1">50% done (%1)</a>')
+        local ok, err = h.check_xml(doc)
+        assert_true(ok, tostring(err))
+    end)
+
+    it("a_toc_inside_containers_stays_well_formed", function()
+        for _, with_heading in ipairs({ true, false }) do
+            local blocks = {
+                block("column_list", {}, { has_children = true, children = {
+                    block("column", {}, { has_children = true, children = {
+                        block("table_of_contents", {}),
+                    } }),
+                } }),
+                block("bulleted_list_item", { rich_text = rt("item") }, { has_children = true,
+                    children = { block("table_of_contents", {}) } }),
+                block("toggle", { rich_text = rt("Fold") }, { has_children = true,
+                    children = { block("table_of_contents", {}) } }),
+            }
+            if with_heading then blocks[#blocks + 1] = block("heading_2", { rich_text = rt("H") }) end
+            local doc = page(blocks)
+            local ok, err = h.check_xml(doc)
+            assert_true(ok, tostring(err))
+            assert_not_contains(doc, "<!--")
+            local _, count = doc:gsub('<a href="#h1">H</a>', "")
+            assert_eq(count, with_heading and 3 or 0)
+        end
+    end)
+
+    -- A bundle renders each chapter on its own: its contents are its own.
+    it("each_page_lists_only_its_own_headings", function()
+        local one = page { block("table_of_contents", {}), block("heading_1", { rich_text = rt("Alpha") }) }
+        local two = page { block("table_of_contents", {}), block("heading_1", { rich_text = rt("Beta") }) }
+        assert_contains(one, '<a href="#h1">Alpha</a>')
+        assert_not_contains(one, "Beta")
+        assert_contains(two, '<a href="#h1">Beta</a>')
+        assert_not_contains(two, "Alpha")
+    end)
+
+    it("an_empty_heading_is_left_out", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("heading_1", { rich_text = {} }),
+            block("heading_1", { rich_text = rt("Real") }),
+        }
+        assert_not_contains(doc, '<a href="#h1">')
+        assert_contains(doc, '<a href="#h2">Real</a>')
+    end)
+
+    -- Page text can never become the marker: "<" is always escaped.
+    it("text_that_looks_like_the_marker_stays_text", function()
+        local doc = page {
+            block("paragraph", { rich_text = rt("<!--ns-toc-->") }),
+            block("heading_1", { rich_text = rt("One") }),
+        }
+        assert_contains(doc, "&lt;!--ns-toc--&gt;")
+        assert_not_contains(doc, "ns-toc\">")
+    end)
+
+    it("the_stylesheet_indents_the_levels", function()
+        assert_contains(X.STYLESHEET, ".ns-toc-2")
+        assert_contains(X.STYLESHEET, ".ns-toc-3")
+    end)
+end)
+
+-- D23: no renderer on the device, so the code stays, labelled.
+describe("mermaid", function()
+    it("labels_a_mermaid_block_as_a_diagram_shown_as_code", function()
+        local out = render({
+            block("code", { rich_text = rt("graph TD; A-->B"), language = "mermaid" }),
+        })
+        assert_contains(out, "Mermaid diagram (shown as code)")
+        assert_contains(out, '<pre><code class="language-mermaid">graph TD; A--&gt;B</code></pre>')
+        assert_true(out:find("Mermaid diagram", 1, true) < out:find("<pre>", 1, true))
+    end)
+
+    it("other_code_has_no_label", function()
+        local out = render({ block("code", { rich_text = rt("x"), language = "lua" }) })
+        assert_not_contains(out, "diagram")
+    end)
+end)

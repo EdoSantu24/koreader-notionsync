@@ -92,6 +92,11 @@ p { margin: 0.6em 0; }
 img { max-width: 100%; height: auto; }
 figure, .ns-figure { margin: 1em 0; text-align: center; }
 .ns-caption { font-size: 0.85em; font-style: italic; text-align: center; margin: 0.3em 0 0; }
+.ns-code-label { font-size: 0.85em; font-style: italic; margin: 0.8em 0 0; }
+.ns-toc { margin: 0.8em 0; }
+.ns-toc p { margin: 0.2em 0; }
+.ns-toc-2 { padding-left: 1.2em; }
+.ns-toc-3 { padding-left: 2.4em; }
 code { font-family: monospace; }
 pre { font-family: monospace; font-size: 0.85em; white-space: pre-wrap;
       background: #f4f4f4; padding: 0.6em; margin: 0.8em 0; }
@@ -425,11 +430,15 @@ H.code = function(block, ctx)
     -- block are noise, and <strong> inside <pre> reads badly.
     local text = X.escapeText(X.plainText(payload.rich_text))
     local lang = payload.language
-    local class = ""
+    local class, label = "", ""
     if type(lang) == "string" and lang ~= "" then
         class = ' class="language-' .. X.escapeAttr(lang) .. '"'
+        -- D23: nothing on the device can draw it, so say what the code is.
+        if lang:lower() == "mermaid" then
+            label = '<p class="ns-code-label">Mermaid diagram (shown as code)</p>\n'
+        end
     end
-    return "<pre><code" .. class .. ">" .. text .. "</code></pre>\n"
+    return label .. "<pre><code" .. class .. ">" .. text .. "</code></pre>\n"
         .. caption_of(block, ctx)
 end
 
@@ -650,7 +659,15 @@ local function bare_placeholder(block, ctx)
     return placeholder(ctx, block.type)
 end
 
-H.table_of_contents = bare_placeholder
+-- The page's headings come after the block, so it is a marker that
+-- renderPage replaces once they are all known. Page text can never produce
+-- the marker: escapeText turns every "<" into "&lt;".
+local TOC_MARKER = "<!--ns-toc-->\n"
+local TOC_PATTERN = TOC_MARKER:gsub("%p", "%%%0")
+
+H.table_of_contents = function()
+    return TOC_MARKER
+end
 H.breadcrumb = bare_placeholder
 
 -- A placeholder, as it always was, unless it points at a chapter of the same
@@ -812,6 +829,24 @@ end
 -- Document
 --------------------------------------------------------------------------------
 
+-- Replaces each table_of_contents marker with links to the page's headings
+-- (ctx.toc, in page order), or with nothing when it has none.
+function X.fillTableOfContents(body, ctx)
+    local out = {}
+    for _, entry in ipairs(ctx.toc) do
+        -- Escaped first: escapeText drops control bytes, which would
+        -- otherwise leave a link with no text.
+        local label = X.escapeText(entry.text)
+        if label:match("%S") then
+            out[#out + 1] = '<p class="ns-toc-' .. entry.level .. '"><a href="#'
+                .. X.escapeAttr(entry.anchor) .. '">' .. label .. "</a></p>\n"
+        end
+    end
+    local list = #out > 0 and ('<div class="ns-toc">\n' .. table.concat(out) .. "</div>\n") or ""
+    -- A function, so a "%" in a heading is not read as a capture reference.
+    return (body:gsub(TOC_PATTERN, function() return list end))
+end
+
 -- opts = { title, blocks, image_map, references, links, notice }
 -- (references, links: see newContext). `notice` is a bundle chapter whose page
 -- could not be fetched or was over the book's budget (D19, D21): it renders
@@ -820,7 +855,7 @@ end
 function X.renderPage(opts)
     local ctx = X.newContext(opts.image_map, opts.references, opts.links)
     local title = opts.title or "Untitled"
-    local body = renderBlocks(opts.blocks or {}, ctx, 0)
+    local body = X.fillTableOfContents(renderBlocks(opts.blocks or {}, ctx, 0), ctx)
     if opts.notice then body = placeholder(ctx, opts.notice) .. body end
 
     -- The XML declaration must be the very first byte of the file. Note that Lua

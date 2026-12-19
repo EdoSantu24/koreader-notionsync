@@ -1657,7 +1657,10 @@ function NotionSync:syncOnePage(ctx)
     return
   end
 
-  local is_update = reason == "edited" or reason == "relinked"
+  local is_update = reason == "edited" or reason == "relinked" or reason == "recheck"
+  -- D22: taken before the first request, so a slow fetch cannot hide an edit
+  -- made in the page's edit minute.
+  local fetch_started = os.time()
 
   local function detail(text)
     return self:progressText(ctx.source_index, ctx.source_count,
@@ -1738,7 +1741,8 @@ function NotionSync:syncOnePage(ctx)
 
   if build_ok then
     -- Recorded only after the archive was written AND verified.
-    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root, refs)
+    self.storage:recordSynced(page.id, last_edited, ctx.filename, ctx.dir, ctx.root, refs, nil,
+      self.storage.needsRecheck(last_edited, fetch_started))
     if is_update then
       stats.updated = stats.updated + 1
     else
@@ -1813,6 +1817,9 @@ function NotionSync:syncBundle(ctx)
 
   local links = NotionBundle.links(bundle)
   local count = #bundle.chapters
+  -- D22: before the first chapter's request, so every chapter is fetched
+  -- after it.
+  local fetch_started = os.time()
   local remaining = NotionBundle.REQUEST_BUDGET
   local failed_ids = {}
   local chapter_index, image_index = 0, 0
@@ -1919,9 +1926,14 @@ function NotionSync:syncBundle(ctx)
 
   if ok then
     -- Recorded only after the archive was written AND verified.
+    local edits = {}
+    for _, chapter in ipairs(bundle.chapters) do
+      if chapter.last_edited ~= nil then edits[#edits + 1] = chapter.last_edited end
+    end
     self.storage:recordSynced(head.id, head.last_edited, ctx.filename, ctx.dir, ctx.root,
-      NotionBundle.markFailed(signature, failed_ids), ids)
-    if reason == "edited" or reason == "relinked" then
+      NotionBundle.markFailed(signature, failed_ids), ids,
+      self.storage.needsRecheck(edits, fetch_started))
+    if reason == "edited" or reason == "relinked" or reason == "recheck" then
       stats.updated = stats.updated + 1
     else
       stats.new = stats.new + 1
