@@ -416,6 +416,44 @@ cancel or an archive error always fails the whole book and keeps the old one.
   is not rebuilt that sync ("rebuilt once closed", the D10 pattern).
   Proposed: do it. Alternative: accept and document the shift.
 
+**Built and verified (2026-12-19).** New module `bundle.lua`,
+`epub.buildBook`, `syncBundle` in `main.lua`, links in `xhtml.lua`. Specs:
+`spec/bundle_spec.lua`, `build_book` in `spec/epub_spec.lua`, `book_links` in
+`spec/xhtml_spec.lua`, `sync_bundles` and `bundle_picker` in
+`spec/main_spec.lua`. 54 of the 64 new tests fail on the code before the
+feature. The other 10 pin behaviour that must not change.
+Verified on the Kindle Colorsoft, with Foundation bundled from the picker:
+- The first sync built `02_Foundation/00_Foundation.epub`: 7 chapters in
+  Notion's order, 71 requests in ~42 s, 110 KB.
+- The table of contents nests the 7 chapters with their headings (74
+  entries).
+- Every `->` line and every mention between chapters opened the right
+  chapter. Mentions of pages outside the book kept their Notion link.
+- The 6 per-page books were reported as replaced and kept, sidecars
+  included, with no "no longer in Notion" line.
+- An unchanged second sync ran the walk only (15 requests) and rebuilt
+  nothing.
+- After editing 1.1 in Notion, only Foundation was rebuilt. The record
+  changed only in 1.1's timestamp. With no chapter moved, the sidecar was not
+  touched, and the book reopened where it had been left (chapter 3).
+- `crash.log` has no errors.
+- Found on the device: Notion's page links are now
+  `https://app.notion.com/p/<id>`. Mentions were linked by id already; inline
+  URL links of that form now match too.
+
+Not exercised on the device:
+- The remap after a chapter is inserted before the reader's place (covered
+  by specs).
+- A whole-tree bundle.
+- The "rebuilt once closed" deferral.
+- A failed chapter.
+
+Known limits:
+- Turning bundle mode off rebuilds the head as one page, and positions saved
+  in its later chapters then open at the start of the book (no remap back).
+- The `[table_of_contents]` placeholder is pre-existing and also appears in
+  per-page books.
+
 ### Deferred
 - **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one
   appears in a synced tree.
