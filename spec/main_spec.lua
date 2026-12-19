@@ -2672,9 +2672,12 @@ describe("sync_bundles_recheck", function()
 
     it("a_book_whose_chapter_was_just_edited_is_rebuilt_next_sync", function()
         run(function()
+            -- Once, so both syncs see the same string (PR #22 review F3): a
+            -- minute rollover between them would test "relinked" instead.
+            local just_now = os.date("!%Y-%m-%dT%H:%M:00.000Z")
             local function world()
                 local w = book_world()
-                w.children.p2[1].last_edited_time = os.date("!%Y-%m-%dT%H:%M:00.000Z")
+                w.children.p2[1].last_edited_time = just_now
                 return w
             end
             local first = sync_bundle(world(), bundled({ "p2" }))
@@ -2683,6 +2686,7 @@ describe("sync_bundles_recheck", function()
             local second = sync_bundle(world(), bundled({ "p2" }), first.storage)
             assert_eq(#second.books, 1)
             assert_eq(second.stats.updated, 1)
+            assert_eq(second.storage.pages.p2.refs, first.storage.pages.p2.refs)
         end)
     end)
 

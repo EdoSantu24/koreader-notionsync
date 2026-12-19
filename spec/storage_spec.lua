@@ -973,6 +973,29 @@ describe("recheck_rounded_minutes", function()
     end)
 
     -- A bundle: any member edited just before the fetch.
+    -- PR #22 review F1: a member with no timestamp must not hide later ones.
+    it("a_list_with_a_missing_timestamp_still_checks_the_rest", function()
+        assert_true(Storage.needsRecheck({ nil, EDIT }, AT + 10))
+        assert_true(Storage.needsRecheck({ [1] = "T1", [3] = EDIT }, AT + 10))
+    end)
+
+    -- PR #22 review F5: the parser says nil for anything that is not one.
+    it("a_malformed_timestamp_has_no_time", function()
+        assert_eq(Storage.editTime("2026-12-08T10:15:00123Z"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00.Z"), nil)
+        assert_eq(Storage.editTime("2026-13-08T10:15:00.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-32T10:15:00.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-00T10:15:00.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-08T24:15:00.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:60:00.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:61.000Z"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00.000+24:00"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00.000+01:60"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00.000Zjunk"), nil)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00.5Z"), AT)
+        assert_eq(Storage.editTime("2026-12-08T10:15:00Z"), AT)
+    end)
+
     it("a_list_rechecks_if_any_member_is_recent", function()
         assert_true(Storage.needsRecheck({ "2026-01-01T00:00:00.000Z", EDIT, "T1" }, AT + 10))
         assert_false(Storage.needsRecheck({ "2026-01-01T00:00:00.000Z", "T1" }, AT + 10))

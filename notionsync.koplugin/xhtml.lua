@@ -834,9 +834,12 @@ end
 function X.fillTableOfContents(body, ctx)
     local out = {}
     for _, entry in ipairs(ctx.toc) do
-        if entry.text ~= "" then
+        -- Escaped first: escapeText drops control bytes, which would
+        -- otherwise leave a link with no text.
+        local label = X.escapeText(entry.text)
+        if label:match("%S") then
             out[#out + 1] = '<p class="ns-toc-' .. entry.level .. '"><a href="#'
-                .. entry.anchor .. '">' .. X.escapeText(entry.text) .. "</a></p>\n"
+                .. X.escapeAttr(entry.anchor) .. '">' .. label .. "</a></p>\n"
         end
     end
     local list = #out > 0 and ('<div class="ns-toc">\n' .. table.concat(out) .. "</div>\n") or ""

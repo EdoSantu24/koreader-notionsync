@@ -1927,7 +1927,9 @@ function NotionSync:syncBundle(ctx)
   if ok then
     -- Recorded only after the archive was written AND verified.
     local edits = {}
-    for i, chapter in ipairs(bundle.chapters) do edits[i] = chapter.last_edited end
+    for _, chapter in ipairs(bundle.chapters) do
+      if chapter.last_edited ~= nil then edits[#edits + 1] = chapter.last_edited end
+    end
     self.storage:recordSynced(head.id, head.last_edited, ctx.filename, ctx.dir, ctx.root,
       NotionBundle.markFailed(signature, failed_ids), ids,
       self.storage.needsRecheck(edits, fetch_started))

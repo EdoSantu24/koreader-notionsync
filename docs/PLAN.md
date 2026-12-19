@@ -482,8 +482,10 @@ Before tagging the release that carries Phases 1-7:
   eb6fb1d). v2024.11 falls back to `main.lua`'s `name`, the same value.
 - Mermaid stays code, labelled (D23).
 Acceptance on the device: a page with a table of contents shows the links
-and they jump; editing a page and syncing right away rebuilds it again on the
-next sync, and a third sync rebuilds nothing; `crash.log` has no
+and they jump. Editing a page and syncing right away marks it for a recheck;
+a sync started at least 2 minutes after the edit minute rebuilds it and
+settles it, and a sync after that rebuilds nothing. (Syncs started within
+those 2 minutes keep rebuilding it, by design.) `crash.log` has no
 `_meta.lua` warning after a restart.
 
 ### Deferred

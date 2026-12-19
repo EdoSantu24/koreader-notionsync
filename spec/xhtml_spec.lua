@@ -994,6 +994,64 @@ describe("table_of_contents", function()
         assert_eq(ctx.placeholders, 0)
     end)
 
+    -- PR #22 review F4: a heading of spaces only has nothing to link.
+    it("a_blank_heading_is_left_out", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("heading_1", { rich_text = rt("   ") }),
+            block("heading_1", { rich_text = rt("Real") }),
+        }
+        assert_not_contains(doc, '<a href="#h1">')
+        assert_contains(doc, '<a href="#h2">Real</a>')
+    end)
+
+    -- PR #22 review F2.
+    it("a_percent_sign_in_a_heading_and_two_toc_blocks", function()
+        local doc = page {
+            block("table_of_contents", {}),
+            block("heading_1", { rich_text = rt("50% done (%1)") }),
+            block("table_of_contents", {}),
+        }
+        local _, count = doc:gsub('<div class="ns%-toc">', "")
+        assert_eq(count, 2)
+        assert_contains(doc, '<a href="#h1">50% done (%1)</a>')
+        local ok, err = h.check_xml(doc)
+        assert_true(ok, tostring(err))
+    end)
+
+    it("a_toc_inside_containers_stays_well_formed", function()
+        for _, with_heading in ipairs({ true, false }) do
+            local blocks = {
+                block("column_list", {}, { has_children = true, children = {
+                    block("column", {}, { has_children = true, children = {
+                        block("table_of_contents", {}),
+                    } }),
+                } }),
+                block("bulleted_list_item", { rich_text = rt("item") }, { has_children = true,
+                    children = { block("table_of_contents", {}) } }),
+                block("toggle", { rich_text = rt("Fold") }, { has_children = true,
+                    children = { block("table_of_contents", {}) } }),
+            }
+            if with_heading then blocks[#blocks + 1] = block("heading_2", { rich_text = rt("H") }) end
+            local doc = page(blocks)
+            local ok, err = h.check_xml(doc)
+            assert_true(ok, tostring(err))
+            assert_not_contains(doc, "<!--")
+            local _, count = doc:gsub('<a href="#h1">H</a>', "")
+            assert_eq(count, with_heading and 3 or 0)
+        end
+    end)
+
+    -- A bundle renders each chapter on its own: its contents are its own.
+    it("each_page_lists_only_its_own_headings", function()
+        local one = page { block("table_of_contents", {}), block("heading_1", { rich_text = rt("Alpha") }) }
+        local two = page { block("table_of_contents", {}), block("heading_1", { rich_text = rt("Beta") }) }
+        assert_contains(one, '<a href="#h1">Alpha</a>')
+        assert_not_contains(one, "Beta")
+        assert_contains(two, '<a href="#h1">Beta</a>')
+        assert_not_contains(two, "Alpha")
+    end)
+
     it("an_empty_heading_is_left_out", function()
         local doc = page {
             block("table_of_contents", {}),
