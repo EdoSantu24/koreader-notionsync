@@ -347,6 +347,77 @@ describe("pagetree_exclusions", function()
         local nodes = PageTree.walk(kb_api(), S, "root", { excluded = { concepts = true } })
         assert_eq(by_id(nodes).concepts, nil)
     end)
+
+    -- Phase 6: an id hand-edited into the settings file undashed or in upper
+    -- case must still exclude the dashed id on the child_page block.
+    it("matches_an_excluded_id_written_without_dashes", function()
+        local api = fake_api({ root = one { cp("ab-cd", "Kept out", nil, true), cp("x", "Kept", nil, false) } })
+        local nodes, meta = PageTree.walk(api, S, "root", { excluded = { ABCD = true } })
+        assert_eq(ids(nodes), "root,x")
+        assert_eq(count(api.calls, "ab-cd"), 0)
+        assert_eq(meta.excluded[1].id, "ab-cd")
+    end)
+
+    -- Only true excludes: a hand edit to false means "included".
+    it("does_not_exclude_an_id_set_to_false", function()
+        local nodes = PageTree.walk(kb_api(), S, "root", { excluded = { start = false } })
+        assert_true(by_id(nodes).start ~= nil)
+    end)
+
+    -- PR #20 review F1: nor does any other truthy value, as in the picker,
+    -- which would otherwise show the page ticked while the sync left it out.
+    it("does_not_exclude_a_non_boolean_value", function()
+        local nodes, meta = PageTree.walk(kb_api(), S, "root",
+            { excluded = { start = "false", concepts = 1 } })
+        assert_true(by_id(nodes).start ~= nil)
+        assert_true(by_id(nodes).concepts ~= nil)
+        assert_eq(#meta.excluded, 0)
+    end)
+end)
+
+describe("pagetree_list_children", function()
+    -- The Phase 6 picker's listing: one page's children, not a walk.
+    it("lists_pages_and_databases_in_order_across_cursors", function()
+        local api = fake_api({
+            p = {
+                { results = { cp("a", "A"), para("x") }, has_more = true, next_cursor = "c1" },
+                { results = { db("d", "D"), cp("b", "B", nil, false) }, has_more = false },
+            },
+        })
+        local kids = PageTree.listChildren(api, "p")
+        assert_eq(ids(kids), "a,d,b")
+        assert_eq(kids[2].kind, "database")
+        assert_eq(kids[3].has_children, false)
+        assert_eq(#api.calls, 2)
+        assert_eq(count(api.calls, "a"), 0, "children of children are not listed")
+    end)
+
+    it("reports_a_failed_listing", function()
+        local kids, reason, failed = PageTree.listChildren(fake_api({}, nil, { fail_on = { p = "rate_limited" } }), "p")
+        assert_eq(kids, nil)
+        assert_eq(reason, "rate_limited")
+        assert_true(failed)
+    end)
+
+    -- A server that kept returning has_more with a fresh cursor would
+    -- otherwise list forever on the picker.
+    it("stops_after_the_request_cap", function()
+        local api = {
+            n = 0,
+            getBlockChildren = function(self)
+                self.n = self.n + 1
+                return true, { results = {}, has_more = true, next_cursor = "c" .. self.n }
+            end,
+        }
+        h.logger.reset()
+        local kids, reason = PageTree.listChildren(api, "p")
+        assert_eq(kids, nil)
+        assert_contains(reason, "too many")
+        assert_eq(api.n, PageTree.LIST_REQUEST_CAP)
+        -- PR #20 review F5: the picker shows only the reason; crash.log says which page.
+        assert_true(h.logger.logged("warn", "listing stopped at"), "the cap is logged")
+        assert_true(h.logger.logged("warn", "for p"), "with the page id")
+    end)
 end)
 
 describe("pagetree_width", function()

@@ -1,6 +1,6 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-5 done. Phase 6 next.** D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-6 done.** Phase 7 (bundle mode) is deferred. D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -242,11 +242,35 @@ Evidence and method in `docs/notion-api-facts.md`.
   - The first sync after upgrading rebuilds every tree parent once (no stored
     signature yet).
 
-### Phase 6: Exclude subpages
+### Phase 6: Exclude subpages -- DONE 2026-12-19
 - In the picker, a ticked page opens its children with toggles (one
   `getBlockChildren`, not a full walk); stored as `excluded`.
 - *Done when:* an excluded subtree is not walked (no requests) and is reported
   as excluded, not orphaned.
+- Built as D13: a ticked page gets a narrow "Subpages ›" button; each level is
+  one `PageTree.listChildren` (shared with the walk) in Notion's order, and an
+  included child page can be opened in turn. Every level edits the root's one
+  `excluded` set, compared normalised (`idKey`) in the picker and in
+  `PageTree.walk`, so a hand-edited undashed id works. The selection is copied
+  until Save. Specs: `subpage_picker`, `sync_exclusions` in
+  `spec/main_spec.lua`; `pagetree_list_children` and the undashed-id cases in
+  `spec/pagetree_spec.lua`.
+- Verified on the Kindle Colorsoft: unticked Start here (leaf) and Concepts
+  (database) under the KB. Settings stored both dashed ids; the walk took 14
+  requests for 16 nodes (full tree: 15 for 18); the summary counted them as
+  excluded with no "no longer in Notion" line; both books stayed untouched;
+  only the root was rebuilt (its references changed). Re-ticked: 18 nodes in
+  15 requests, `excluded` dropped from the settings, only the root rebuilt,
+  nothing moved or re-downloaded. `crash.log` clean for both runs.
+  Reviewed in Antigravity (PR #20): 5 findings, all fixed after the device
+  test (`== true` everywhere, stricter widget stubs, a two-step re-include
+  spec, the current page name in the header, the listing cap logged).
+- ButtonDialog scrolling (PR #18 Q1): v2026.07.1 wraps a dialog taller than the
+  screen in a ScrollableContainer, and the pickers now keep the scroll offset
+  across a redraw. Still not exercised on device with a list that long.
+- Not done: excluded ids are never cleaned up; an id whose page was deleted
+  stays in the set, harmlessly. D12's known limit (an excluded subtree under a
+  renamed ancestor is reported) is unchanged.
 
 ### Deferred
 - **Phase 7, bundle mode** (one EPUB per subtree, chapters, working internal

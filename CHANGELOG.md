@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported when the tree was only partly read (a limit hit, a failed listing).
 - A page whose subpages were renamed, reordered, added or removed is rebuilt,
   so its `-> ...` lines name the files that are actually there.
+- **Leave subpages out of a synced page.** In *Select Pages*, a ticked page has
+  a *Subpages ›* button listing its subpages and databases in Notion's order;
+  untick one to leave it, and everything under it, out of the sync. A subpage
+  can be opened in turn to leave out something deeper. A left-out subpage costs
+  no requests, is counted as "excluded" in the summary, and its books already
+  on the device stay where they are. The other subpages keep their numbers, so
+  leaving one out, or ticking it again later, renames nothing.
 
 ### Changed
 

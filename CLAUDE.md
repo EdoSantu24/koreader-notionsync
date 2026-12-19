@@ -121,6 +121,14 @@ accessible page, rows and subpages included, and a root is a page whose parent
 is the workspace or is not itself among the results. An empty selection may be
 saved; `syncNow` refuses only when neither list has anything.
 
+A ticked page has a "Subpages ›" button (`showSubpages`): one
+`PageTree.listChildren` per level, drilling down to any depth, all levels
+editing the root's one `excluded` set (D4, D13). Exclusion ids are compared
+with `idKey` everywhere -- the picker, `PageTree.walk`, the orphan check --
+because a hand-edited settings file may hold them undashed. `showToggleList`
+copies the selection, `excluded` included, so nothing reaches the settings
+until Save.
+
 ### Sync state
 
 `<settings dir>/notionsync_state.lua` (a `LuaSettings` file), keyed by Notion page
