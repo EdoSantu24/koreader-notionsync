@@ -242,13 +242,16 @@ end
 -- (a move does not change its last_edited_time). Records written before page
 -- trees hold a bare filename. `root` is the id of the page tree that owns the
 -- page, nil for a directly selected database; it scopes the orphan check to
--- one tree. `refs` is the signature shouldSync compares.
-function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root, refs)
+-- one tree. `refs` is the signature shouldSync compares. `chapters` (bundle
+-- mode only) is the book's chapter ids in spine order, which the next rebuild
+-- needs to move KOReader's saved positions to their chapters (D20).
+function NotionStorage:recordSynced(page_id, last_edited, filename, dir, root, refs, chapters)
     self.pages[page_id] = {
         last_edited = last_edited,
         path = self:relativePath(filename, dir),
         root = root,
         refs = refs,
+        chapters = chapters,
         synced_at = os.time(),
     }
     self.state_dirty = true

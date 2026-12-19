@@ -28,6 +28,7 @@ local SPEC_FILES = {
     "spec/blocktree_spec.lua",
     "spec/pagetree_spec.lua",
     "spec/relocate_spec.lua",
+    "spec/bundle_spec.lua",
     "spec/api_spec.lua",
     "spec/main_spec.lua",
 }

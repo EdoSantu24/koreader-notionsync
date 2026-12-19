@@ -131,10 +131,17 @@ th { font-weight: bold; background: #eee; }
 -- `references` maps a child_page / child_database block id to the child's
 -- on-device name relative to this page's folder ("02_Foundation/"). Only a
 -- page-tree page has them; see page_reference.
-function X.newContext(image_map, references)
+--
+-- `links` (bundle mode only, D18) maps a normalised page id to the chapter
+-- that page became in the same book, { href, title }. A reference, a
+-- link_to_page or a link whose target is in it becomes an in-book link; every
+-- other target renders as it does in a one-page book. nil everywhere else, so
+-- a one-page book cannot change.
+function X.newContext(image_map, references, links)
     return {
         image_map = image_map or {},
         references = references or {},
+        links = links,
         unsupported = {},   -- block type -> count
         unsupported_total = 0,
         missing_images = 0,
@@ -151,6 +158,47 @@ end
 local function placeholder(ctx, text)
     note_placeholder(ctx)
     return "<p class=\"ns-placeholder\">[" .. X.escapeText(text) .. "]</p>\n"
+end
+
+--------------------------------------------------------------------------------
+-- In-book links (bundle mode, D18)
+--------------------------------------------------------------------------------
+
+local function id_key(id)
+    return (tostring(id or ""):gsub("-", ""):lower())
+end
+
+local HEX32 = string.rep("%x", 32)
+
+-- The page id an inline link points at, if it points into Notion at all.
+-- Notion writes a link to another page of the workspace as "/<id>" (sometimes
+-- with a "#block" fragment) or as a notion.so / notion.site URL whose last
+-- path segment ends in the id, after a title slug. Anything else is a link to
+-- the outside world and is never touched.
+local function notion_target(href)
+    if type(href) ~= "string" then return nil end
+    local path = href:gsub("[?#].*$", "")
+    local internal = path:sub(1, 1) == "/"
+        or path:find("^https?://[%w%.%-]*notion%.so/")
+        or path:find("^https?://[%w%.%-]*notion%.site/")
+    if not internal then return nil end
+    local last = path:match("([^/]+)/?$")
+    if not last then return nil end
+    return last:gsub("-", ""):lower():match(HEX32 .. "$")
+end
+
+-- The chapter a rich-text segment links to, or nil. A page mention names its
+-- target outright; any other link is read from its URL.
+local function chapter_link(segment, ctx)
+    if not ctx or not ctx.links then return nil end
+    local target
+    local mention = segment.mention
+    if segment.type == "mention" and type(mention) == "table" and mention.type == "page"
+        and type(mention.page) == "table" then
+        target = mention.page.id
+    end
+    target = target or notion_target(segment.href)
+    return target and ctx.links[id_key(target)] or nil
 end
 
 --------------------------------------------------------------------------------
@@ -201,7 +249,10 @@ function X.renderRichText(rich_text, ctx)
                 end
             end
 
-            if type(segment.href) == "string" and segment.href ~= "" then
+            local link = chapter_link(segment, ctx)
+            if link then
+                content = '<a href="' .. X.escapeAttr(link.href) .. '">' .. content .. "</a>"
+            elseif type(segment.href) == "string" and segment.href ~= "" then
                 content = '<a href="' .. X.escapeAttr(segment.href) .. '">'
                     .. content .. "</a>"
             end
@@ -530,7 +581,16 @@ H.synced_block = passthrough_container(nil)
 -- it stays a placeholder: database rows' subpages are not synced (D5), and a
 -- child the walk left out (excluded, capped, failed) is not on the device
 -- either. Pointing at a file that is not there would be a lie.
+local function chapter_reference(link)
+    return '<p><a href="' .. X.escapeAttr(link.href) .. '">'
+        .. X.escapeText("-> " .. tostring(link.title or "Untitled")) .. "</a></p>\n"
+end
+
+-- In a bundle (D18) a child page that is a chapter of the same book is a link
+-- to it; the line keeps its shape, so the chapter's layout is unchanged.
 local function page_reference(block, ctx)
+    local link = ctx.links and ctx.links[id_key(block.id)]
+    if link then return chapter_reference(link) end
     local target = ctx.references[block.id]
     if type(target) == "string" and target ~= "" then
         return "<p>" .. X.escapeText("-> " .. target) .. "</p>\n"
@@ -590,7 +650,17 @@ end
 
 H.table_of_contents = bare_placeholder
 H.breadcrumb = bare_placeholder
-H.link_to_page = bare_placeholder
+
+-- A placeholder, as it always was, unless it points at a chapter of the same
+-- book (D18). Its target's title is not known without a request, so nothing
+-- better can be said about a target outside the book.
+H.link_to_page = function(block, ctx)
+    local payload = block.link_to_page
+    local target = type(payload) == "table" and (payload.page_id or payload.database_id)
+    local link = ctx.links and target and ctx.links[id_key(target)]
+    if link then return chapter_reference(link) end
+    return placeholder(ctx, block.type)
+end
 H.unsupported = bare_placeholder
 
 --------------------------------------------------------------------------------
@@ -740,12 +810,16 @@ end
 -- Document
 --------------------------------------------------------------------------------
 
--- opts = { title, blocks, image_map, references }  (references: see newContext)
+-- opts = { title, blocks, image_map, references, links, notice }
+-- (references, links: see newContext). `notice` is a bundle chapter whose page
+-- could not be fetched or was over the book's budget (D19, D21): it renders
+-- as a visible placeholder under the title, never as an empty chapter.
 -- Returns xhtml, ctx  (ctx.toc drives the NCX; ctx counters drive the report)
 function X.renderPage(opts)
-    local ctx = X.newContext(opts.image_map, opts.references)
+    local ctx = X.newContext(opts.image_map, opts.references, opts.links)
     local title = opts.title or "Untitled"
     local body = renderBlocks(opts.blocks or {}, ctx, 0)
+    if opts.notice then body = placeholder(ctx, opts.notice) .. body end
 
     -- The XML declaration must be the very first byte of the file. Note that Lua
     -- skips the newline immediately after `[[`, which is what keeps it there.

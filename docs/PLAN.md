@@ -1,6 +1,7 @@
 # Plan: sync page trees, not just databases
 
-Status: **Phases 0-6 done.** Phase 7 (bundle mode) is deferred. D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
+Status: **Phases 0-6 done.** Phase 7 (bundle mode) revived 2026-12-19: decided
+(D14-D21), in progress. D1-D8 accepted 2026-12-08 and recorded in `docs/DECISIONS.md`. Phase 0 results are in
 `docs/notion-api-facts.md`.
 
 ## 1. Problem
@@ -272,10 +273,150 @@ Evidence and method in `docs/notion-api-facts.md`.
   stays in the set, harmlessly. D12's known limit (an excluded subtree under a
   renamed ancestor is reported) is unchanged.
 
+### Phase 7: Bundle mode -- IN PROGRESS (revived 2026-12-19)
+Revives the deferred entry. It partly reverses D1 for the subtrees the user
+opts in, and only for them: a tree, or part of a tree, not in bundle mode syncs
+exactly as Phases 1-6 left it (D7 and every path unchanged). Every proposal
+marked *(Q)* below was accepted as written: Q1-Q8 are D14-D21.
+
+**What a bundle is.** One EPUB for a page and the pages under it. Each page is
+one chapter (its own XHTML file in the spine), in the walk's pre-order (a page,
+then its subtree, then its next sibling), which is Notion's reading order. The
+NCX nests chapters as the tree does, and each chapter keeps today's h1/h2
+entries under it. Every chapter is rendered exactly as its per-page book is
+today (same `<h1 class="ns-title">`, same body), except that references and
+links to other chapters become in-book links.
+
+**Unit and opt-in *(Q1)*.** Proposed: per subtree. The selection entry gains a
+`bundled` set beside `excluded` (`{ [page id] = true }`, compared with `idKey`
+like `excluded`, copied by `showToggleList` the same way). In the Subpages list
+of page P, a first row "One book: P and its subpages" toggles P; the root's
+own list toggles the whole tree. A bundled page's descendants show the row
+disabled ("in the book of P"): the outermost bundled page wins. Alternatives:
+per selected root only (no way to bundle just Foundation); a global setting
+(bundles every tree, KB included, at the cost below).
+
+**Where the book goes *(Q2)*.** Proposed: in place of the bundled page's own
+`00_` book (`02_Foundation/00_Foundation.epub`; `<Root>/00_<Root>.epub` for a
+whole tree). The path is the same in both modes, so toggling never moves a
+book, and the head chapter is the first spine item in both, so the head
+page's own position and highlights stay where they were (see KOReader below).
+The folder stays: it still holds any database inside the subtree, and the old
+per-page books until they are dealt with *(Q4)*. Alternative: a file beside
+the folder (`02_Foundation.epub`), more visible, but it moves the head's book
+on every toggle and leaves two "Foundation" entries side by side.
+
+**Databases inside a bundled subtree *(Q3)*.** Proposed: they stay folders of
+per-row books (D5, D7), synced by `syncDatabase` at the folder the walk gives
+them, and a chapter refers to one by its path relative to the book's folder
+("-> 03_Concepts/"). Alternative: rows as chapters. Measured below: that turns
+the KB into a ~10.8 MB book rebuilt on every edit to any of 61 pages.
+
+**Switching an existing tree to bundle mode *(Q4)*.** The per-page books of
+the members stay on the device (D6: nothing is deleted). Their records are
+kept, untouched, so switching back reuses whatever is still there. Proposed:
+reported each sync while they exist ("N per-page book(s) replaced by a book,
+kept on device: ...", the D12 pattern: deleting them makes the line go away
+and drops their records). They are seen by the walk, so they are never in the
+"no longer in Notion" line. Alternatives: left silently; moved aside into a
+hidden folder (hides books that still hold highlights). **Reading position
+does not carry from a page's book to its chapter**: the per-page book's
+sidecar belongs to that file, and nothing moves it into the bundle's. The one
+exception is the head page, whose book *is* the bundle (Q2).
+
+**Internal links *(Q5)*.** Proposed in scope, inside a bundle only: a
+`child_page` reference, a `link_to_page` block and a page mention whose target
+is a chapter of the same book become `<a href="cNNN.xhtml">`; so does an
+inline link whose URL ends in a member's id (Notion writes internal links as
+`/<id>` or a notion.so URL). Every other target keeps today's behaviour
+(mention: its notion.so link; `link_to_page`: the placeholder; `child_page`:
+the `->` line or placeholder). Per-page books are not touched. Alternative:
+`child_page` references only.
+
+**Change detection.** One record per bundle: the head's own record (keyed by
+its id, `path` the book's), whose `refs` holds a bundle signature instead of
+D11's references signature: one line per chapter in spine order (index, id,
+parent, `last_edited`, title), plus D11-style `id=name` lines for databases it
+refers to, plus a marker for a chapter that failed. Everything in it comes from
+the walk, so an unchanged bundle costs no request beyond the walk and is not
+rebuilt; an edit, an added, removed, renamed or reordered member, or a changed
+exclusion changes it and rebuilds the whole book (reason `relinked`, counted
+as updated). `shouldSync` is unchanged. `relocate` gets the book's path only;
+members' old books are not moved while bundled (they are moved by the next
+per-page sync if bundle mode is turned off). `findOrphans` is unchanged:
+members are seen by the walk, and a member deleted in Notion is reported as
+today if its old book is still there. D8: members are claimed like any node; a
+member an earlier source claimed is left out of the book and reported as a
+duplicate, and links to it count as outside.
+
+**Cost and caps.** Measured from `crash.log` (2026-12-09 and 2026-12-19 runs)
+and the book sizes over MTP:
+
+| Bundle | Pages | Requests (est.) | Time on the Kindle | Book |
+| --- | --- | --- | --- | --- |
+| Foundation | 7 | ~75 (00: 1, 1.1: 15, 1.2: 9, 1.3-1.6 ~12 each) | ~50 s | ~130 KB, no images |
+| KB, databases as folders | 10 | ~85 | ~1 min | ~150 KB |
+| KB, rows as chapters (Q3 alternative) | 61 | ~290 | ~4-5 min | ~10.8 MB, ~30 images (DE-Tiste 5.3 MB, Borup 2.9 MB) |
+
+Observed throughput is ~1.5 requests/s (1.1's 15 requests took 8-11 s), and
+DE-Tiste's 15 images alone took 35 s. The walk (15 requests) runs every sync
+regardless. Each chapter keeps its own per-page budget (`request_budget`, 40),
+and a bundle adds a budget of its own (400 requests, ~5x Foundation): once
+spent, the remaining chapters render a visible "not fetched" placeholder and
+the summary reports it, as a page over its own budget does today *(Q8)*. The chapter
+count is bounded by the walk's node cap (500).
+
+**Memory and robustness.** `epub.lua` gains a multi-chapter build; the
+one-page `build` becomes a one-chapter book with unchanged output. Per chapter,
+in order: fetch its blocks, stream its images (one in memory at a time, shared
+`images/imgNNNNN` numbering, a URL seen in an earlier chapter reused), render
+its XHTML, write it, drop the blocks. The OPF and NCX are written last, so the
+manifest lists only what is in the archive. Peak memory is one chapter's
+blocks plus one image; no temp directory; built at `.part`, verified, renamed.
+A member whose fetch fails *(Q6)*: proposed, the chapter is a visible
+placeholder ("could not be fetched, retried next sync"), the page is counted
+as failed in the summary, and the signature marks it so the next sync rebuilds
+the book. Alternative: the whole book fails and the previous one stays. A
+cancel or an archive error always fails the whole book and keeps the old one.
+
+**KOReader reading position *(Q7)*.** Read at v2026.07.1 (koreader-base
+6e4bc81a, crengine b32a88ff); citations in `docs/notion-api-facts.md`.
+- The position is `last_xpointer`, of the form
+  `/body/DocFragment[N]/body/...`, where N is the 1-based spine index. A book
+  with one spine item writes no `[N]`, and a step without an index resolves to
+  the first match, so a per-page book's xpointers resolve into **chapter 1**
+  of a bundle. That is why the head page goes first and is rendered
+  unchanged.
+- Nothing notices that the file was replaced. `partial_md5_checksum` is never
+  compared, and the cr3 cache just reparses. A valid xpointer is followed
+  blindly into whatever is now at index N. One that no longer resolves opens
+  the book at its start. `last_percent` is deleted on every save, so there is
+  no percent fallback.
+- Annotations (`annotations[].page/pos0/pos1`) load unvalidated. A shifted one
+  silently highlights the new text at the same index, and one that no longer
+  resolves is simply not drawn. `handmade_toc` and `handmade_flow_points` hold
+  xpointers too.
+- Ids do not help: crengine prefixes every id in an EPUB with
+  `_doc_fragment_<i>`, the spine index again.
+- Consequence: when a rebuild adds, removes or reorders a chapter *before*
+  the reader's position, the position and highlights after that point land
+  in a different chapter, silently. An edit inside a chapter shifts positions
+  within that chapter only, exactly as a per-page book's rebuild does today.
+- In `hash` sidecar mode every rebuild, per-page or bundle, orphans the
+  sidecar, because the hash is of the content. That is a pre-existing limit;
+  the Kindle uses `doc`.
+- What can be done: the plugin knows each chapter's old and new index (the
+  record keeps the chapter id list). After a rebuild it could rewrite the
+  sidecar through `DocSettings:open(path)`: `last_xpointer`, each
+  annotation's `page`/`pos0`/`pos1`, and the handmade TOC and flow points,
+  mapping `DocFragment[old]` to `DocFragment[new]` by chapter id. Two limits
+  remain. A chapter that was removed has nowhere to map to, so its
+  annotations are left as they are and reported. And a book open in the
+  reader would overwrite the sidecar from memory on close, so an open bundle
+  is not rebuilt that sync ("rebuilt once closed", the D10 pattern).
+  Proposed: do it. Alternative: accept and document the shift.
+
 ### Deferred
-- **Phase 7, bundle mode** (one EPUB per subtree, chapters, working internal
-  links). Revive if reading Foundation-style sections across files turns out to
-  be painful, or if internal links matter.
 - **Multi-source databases** (needs Notion-Version 2025-09-03). Revive when one
   appears in a synced tree.
 

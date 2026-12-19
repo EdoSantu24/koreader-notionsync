@@ -41,6 +41,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no requests, is counted as "excluded" in the summary, and its books already
   on the device stay where they are. The other subpages keep their numbers, so
   leaving one out, or ticking it again later, renames nothing.
+- **One book for a section (bundle mode).** In a page's *Subpages* list,
+  *One book: ... and its subpages* turns that page and every page under it into
+  a single EPUB, with a chapter per page in Notion's order and a nested table
+  of contents. Choose the top page to make the whole tree one book. The book
+  replaces the page's own `00_` book at the same path. Inside it, subpages,
+  "link to page" blocks, @-mentions and Notion links to another chapter of the
+  same book become links you can tap. Databases inside stay folders of their
+  rows. Any change to a page in the book rebuilds the whole book. When the
+  rebuild adds, removes or reorders chapters, your reading position,
+  highlights and notes are moved to follow their chapters, and the book is not
+  rebuilt while it is open. The per-page books those pages had before stay on
+  the device, and are listed in the summary until you delete them. A page that
+  cannot be fetched shows as a placeholder chapter and is retried on the next
+  sync.
 
 ### Changed
 

@@ -14,7 +14,8 @@ local LuaSettings = require "luasettings"
 local logger = require "logger"
 local util = require "util"
 local _ = require "gettext"
-local T = require("ffi/util").template
+local ffiUtil = require "ffi/util"
+local T = ffiUtil.template
 
 -- Load plugin modules using dofile for local plugin files
 local plugin_dir = debug.getinfo(1).source:match "@?(.*/)" or ""
@@ -25,6 +26,7 @@ local NotionXhtml = dofile(plugin_dir .. "xhtml.lua")
 local NotionBlockTree = dofile(plugin_dir .. "blocktree.lua")
 local NotionPageTree = dofile(plugin_dir .. "pagetree.lua")
 local NotionRelocate = dofile(plugin_dir .. "relocate.lua")
+local NotionBundle = dofile(plugin_dir .. "bundle.lua")
 local ImageManager = dofile(plugin_dir .. "imagemanager.lua")
 
 -- Notion ids compared without dashes or case: the API returns them dashed, but
@@ -60,8 +62,8 @@ function NotionSync:init()
 
   self.selected_databases = self.settings:readSetting "selected_databases" or {}
   -- Page trees, synced after the databases (PLAN.md section 4):
-  -- { { id, name, excluded = { [id] = true } }, ... }, written by
-  -- showPageSelector.
+  -- { { id, name, excluded = { [id] = true }, bundled = { [id] = true } }, ... },
+  -- written by showPageSelector. `bundled` pages become one book each (D14).
   self.selected_pages = self.settings:readSetting "selected_pages" or {}
   -- A default only: an explicitly chosen save directory is never overridden, so
   -- upgrading cannot move anyone's library out from under them.
@@ -445,10 +447,10 @@ local function replace_dialog(old, new)
   return new
 end
 
--- D4 `excluded` sets, compared normalised: one edited by hand may hold an id
--- undashed or in upper case. Only `true` excludes, as in PageTree.walk and
--- syncTree: a hand-edited false, "false" or 1 leaves the page included.
-local function is_excluded(set, id)
+-- D4 `excluded` and D14 `bundled` sets, compared normalised: one edited by
+-- hand may hold an id undashed or in upper case. Only `true` counts, as in
+-- PageTree.walk and syncTree: a hand-edited false, "false" or 1 does nothing.
+local function in_set(set, id)
   local key = id_key(id)
   for k, on in pairs(type(set) == "table" and set or {}) do
     if on == true and id_key(k) == key then return true end
@@ -456,7 +458,7 @@ local function is_excluded(set, id)
   return false
 end
 
-local function count_excluded(set)
+local function count_set(set)
   local n = 0
   for _, on in pairs(type(set) == "table" and set or {}) do
     if on == true then n = n + 1 end
@@ -465,15 +467,16 @@ local function count_excluded(set)
 end
 
 -- Every spelling of the id is removed first, so re-ticking a page excluded by
--- hand under an undashed id really includes it again.
-local function set_excluded(entry, id, on)
-  local set = type(entry.excluded) == "table" and entry.excluded or {}
+-- hand under an undashed id really includes it again. `field` is "excluded"
+-- or "bundled"; an emptied set is removed from the entry.
+local function set_in(entry, field, id, on)
+  local set = type(entry[field]) == "table" and entry[field] or {}
   local key = id_key(id)
   for k in pairs(set) do
     if id_key(k) == key then set[k] = nil end
   end
   if on then set[id] = true end
-  entry.excluded = next(set) ~= nil and set or nil
+  entry[field] = next(set) ~= nil and set or nil
 end
 
 -- A list of toggles in a ButtonDialog, shared by the database and page pickers.
@@ -611,13 +614,17 @@ end
 --
 -- Online-checked again: the picker may have been open long enough for Wi-Fi
 -- to go off.
-function NotionSync:showSubpages(entry, page_id, title, back)
+--
+-- D14: the first row makes the page and everything under it one book
+-- (`entry.bundled`). `book_of` is the title of a bundled ancestor, if any:
+-- the outermost book wins, so the row is then shown disabled.
+function NotionSync:showSubpages(entry, page_id, title, back, book_of)
   NetworkMgr:runWhenOnline(function()
-    self:listSubpages(entry, page_id, title, back)
+    self:listSubpages(entry, page_id, title, back, book_of)
   end)
 end
 
-function NotionSync:listSubpages(entry, page_id, title, back)
+function NotionSync:listSubpages(entry, page_id, title, back, book_of)
   UIManager:show(InfoMessage:new {
     text = _ "Fetching subpages...",
     timeout = 2,
@@ -642,16 +649,30 @@ function NotionSync:listSubpages(entry, page_id, title, back)
   local dialog
   local function show()
     local buttons = {}
+    local bundled = in_set(entry.bundled, page_id)
+    if book_of then
+      buttons[1] = { { text = T(_ "In the book of %1", book_of), enabled = false } }
+    else
+      buttons[1] = {
+        {
+          text = (bundled and "✓ " or "   ") .. T(_ "One book: %1 and its subpages", title),
+          callback = function()
+            set_in(entry, "bundled", page_id, not bundled)
+            show()
+          end,
+        },
+      }
+    end
     -- Not `for _, kid`: that would shadow gettext inside the loop.
     for i = 1, #kids do
       local kid = kids[i]
-      local out = is_excluded(entry.excluded, kid.id)
+      local out = in_set(entry.excluded, kid.id)
       local name = kid.kind == "database" and T(_ "%1 (database)", kid.title) or kid.title
       local row = {
         {
           text = (out and "   " or "✓ ") .. name,
           callback = function()
-            set_excluded(entry, kid.id, not is_excluded(entry.excluded, kid.id))
+            set_in(entry, "excluded", kid.id, not in_set(entry.excluded, kid.id))
             show()
           end,
         },
@@ -662,7 +683,9 @@ function NotionSync:listSubpages(entry, page_id, title, back)
         row[2] = {
           text = _ "Subpages ›",
           width = open_width,
-          callback = function() self:showSubpages(entry, kid.id, kid.title, show) end,
+          callback = function()
+            self:showSubpages(entry, kid.id, kid.title, show, book_of or (bundled and title) or nil)
+          end,
         }
       end
       buttons[#buttons + 1] = row
@@ -788,7 +811,9 @@ function NotionSync:showPageSelector()
         self:showSubpages(entry, entry.id, name, back)
       end,
       open_label = function(entry)
-        local n = count_excluded(entry.excluded)
+        local n, b = count_set(entry.excluded), count_set(entry.bundled)
+        if b > 0 and n > 0 then return T(_ "%1 book(s), %2 excl. ›", b, n) end
+        if b > 0 then return T(_ "%1 book(s) ›", b) end
         return n > 0 and T(_ "%1 excluded ›", n) or _ "Subpages ›"
       end,
       on_save = function(selection)
@@ -938,6 +963,11 @@ function NotionSync:runSync(opts)
     moved = 0,          -- books renamed or moved to their page's new path
     deferred = {},      -- { title, ... } not moved: open in the reader
     orphans = {},       -- { filename, ... } no longer in Notion, kept (D6)
+    -- Phase 7, bundle mode.
+    superseded = {},    -- D17: { filename, ... } per-page books now in a book
+    rebuild_deferred = {}, -- D20: { title, ... } books open in the reader
+    book_limited = 0,   -- D21: chapters not fetched, book over its budget
+    unmapped = 0,       -- D20: saved positions in a removed chapter
   }
 
   local image_manager = ImageManager:new()
@@ -1004,6 +1034,7 @@ function NotionSync:collectSources(opts)
         id = page.id,
         name = type(page.name) == "string" and page.name ~= "" and page.name or page.id,
         excluded = type(page.excluded) == "table" and page.excluded or nil,
+        bundled = type(page.bundled) == "table" and page.bundled or nil,
       }
     else
       logger.warn("NotionSync: ignoring selected_pages entry", index, "with no id:",
@@ -1448,12 +1479,20 @@ function NotionSync:syncTree(run, source)
   local references = NotionPageTree.references(kept)
   local author = nodes[1].title
 
+  -- D14: the pages under a bundled page are chapters of its book, built with
+  -- it; databases among them stay folders (D16).
+  local bundles, member_of = NotionBundle.plan(kept, source.bundled)
+  local function is_chapter(node)
+    return member_of[node.id] ~= nil and member_of[node.id].head ~= node
+  end
+
   -- Every page whose book is elsewhere moves before anything is built, as one
   -- batch, because a reorder is a set of renames that only make sense together
   -- (two siblings swapping names). Database rows move with their database.
+  -- A chapter has no book of its own, so its old one stays where it is (D17).
   local wanted = {}
   for _, node in ipairs(kept) do
-    if node.kind == "page" then
+    if node.kind == "page" and not is_chapter(node) then
       wanted[#wanted + 1] = {
         id = node.id,
         title = node.title,
@@ -1470,39 +1509,72 @@ function NotionSync:syncTree(run, source)
 
   for node_index = 1, node_count do
     local node = kept[node_index]
-    if not self:tick(self:progressText(run.index, run.count,
-      node_index, node_count, node.title, ""), false) then
-      stats.cancelled = true
-      break
-    end
+    -- A chapter is built with its book, when the loop reaches the head.
+    if not is_chapter(node) then
+      if not self:tick(self:progressText(run.index, run.count,
+        node_index, node_count, node.title, ""), false) then
+        stats.cancelled = true
+        break
+      end
 
-    if run.blocked[id_key(node.id)] then
-      logger.info("NotionSync: not building, its book could not move:", tostring(node.title))
-    elseif node.kind == "database" then
-      self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, root_id)
-    else
-      self:guardedSyncOnePage(run, {
-        -- The walk keeps only what change detection needs, not the page JSON.
-        page = { id = node.id, last_edited_time = node.last_edited },
-        title = node.title,
-        filename = node.filename,
-        dir = node.dir,
-        root = root_id,
-        author = author,
-        references = references[node.id],
-        page_index = node_index,
-        page_count = node_count,
-      })
-    end
+      local book = member_of[node.id]
+      if run.blocked[id_key(node.id)] then
+        logger.info("NotionSync: not building, its book could not move:", tostring(node.title))
+      elseif node.kind == "database" then
+        self:syncDatabase(run, { id = node.id, name = node.title }, node.dir, root_id)
+      else
+        self:guardedSyncOnePage(run, {
+          -- The walk keeps only what change detection needs, not the page JSON.
+          page = { id = node.id, last_edited_time = node.last_edited },
+          title = node.title,
+          filename = node.filename,
+          dir = node.dir,
+          root = root_id,
+          author = author,
+          references = not book and references[node.id] or nil,
+          bundle = book,
+          db_references = book and NotionBundle.databaseReferences(book, references) or nil,
+          page_index = node_index,
+          page_count = node_count,
+        })
+      end
 
-    if stats.cancelled then break end
+      if stats.cancelled then break end
+    end
+  end
+
+  if not stats.cancelled then self:noteSuperseded(stats, bundles) end
+end
+
+-- D17: a bundled page's own per-page book, from before it was bundled, stays
+-- where it is and keeps its record, so turning bundle mode off reuses it. It
+-- is no longer updated, so it is reported each sync while it is there (the
+-- D12 pattern), and its record goes once the book itself has gone.
+function NotionSync:noteSuperseded(stats, bundles)
+  for _, bundle in ipairs(bundles) do
+    local book = self.storage:relativePath(bundle.head.filename, bundle.head.dir)
+    for index = 2, #bundle.chapters do
+      local id = bundle.chapters[index].id
+      local record = self.storage.pages[id]
+      local path = record and record.path
+      if type(path) == "string" and path:find("/", 1, true) and path ~= book then
+        if util.pathExists(self.storage:absolutePath(path)) then
+          logger.info("NotionSync: per-page book now in", book, "-- kept on device:", path)
+          stats.superseded[#stats.superseded + 1] = path:match "[^/]+$"
+        else
+          self.storage:forget(id)
+        end
+      end
+    end
   end
 end
 
 -- ctx: page ({ id, last_edited_time, url }), title, filename, dir (relative to
 -- save_dir), root (owning tree id or nil), author, references (page trees
 -- only, see xhtml.newContext), plus progress counters and the run's stats.
+-- A bundled page (ctx.bundle) builds its whole book instead: syncBundle.
 function NotionSync:syncOnePage(ctx)
+  if ctx.bundle then return self:syncBundle(ctx) end
   local page, title = ctx.page, ctx.title
   local stats = ctx.stats
 
@@ -1625,6 +1697,184 @@ function NotionSync:syncOnePage(ctx)
   end
 end
 
+-- The EPUB writer for a bundle: a seam, so the sync's handling of a book can be
+-- tested by driving the chapters' callbacks without writing an archive.
+function NotionSync:writeBook(opts)
+  return NotionEpub:buildBook(opts)
+end
+
+-- Whether two paths name the same file, as relocate.lua decides it: resolved,
+-- and folded for FAT32.
+local function same_file(a, b)
+  local function canonical(path) return (ffiUtil.realpath(path) or path):lower() end
+  return a:lower() == b:lower() or canonical(a) == canonical(b)
+end
+
+-- One book for a bundled page and every page under it (Phase 7, D14-D21).
+--
+-- ctx is syncOnePage's, for the head page, plus ctx.bundle (NotionBundle.plan)
+-- and ctx.db_references (its chapters' references to databases, D16).
+--
+-- The book's record is the head's own: same id, same path (D15), and in
+-- `refs` the bundle's signature instead of D11's, so shouldSync decides as it
+-- does for a page. Any member edited, added, removed, renamed or reordered
+-- rebuilds the whole book; nothing changed costs nothing beyond the walk.
+function NotionSync:syncBundle(ctx)
+  local bundle, stats = ctx.bundle, ctx.stats
+  local head = bundle.head
+  local signature = NotionBundle.signature(bundle, ctx.db_references)
+  local ids = NotionBundle.chapterIds(bundle)
+
+  local record = self.storage.pages[head.id]
+  local should_sync, reason = self.storage:shouldSync(
+    head.id, head.last_edited, ctx.filename, ctx.dir, signature)
+  if not should_sync then
+    stats.unchanged = stats.unchanged + 1
+    if reason == "adopted" or (record and record.root ~= ctx.root) then
+      self.storage:recordSynced(head.id, head.last_edited, ctx.filename, ctx.dir, ctx.root,
+        signature, ids)
+    end
+    return
+  end
+
+  local output_path = self.storage:getOutputPath(ctx.filename, ctx.dir)
+  -- D20: the reader holds an open book's settings in memory and writes them
+  -- back on closing, which would undo the positions moved below. Rebuilt
+  -- once it is closed.
+  local open = self:openDocument()
+  if open and same_file(open, output_path) then
+    logger.info("NotionSync: book open in the reader, not rebuilding:", output_path)
+    stats.rebuild_deferred[#stats.rebuild_deferred + 1] = ctx.title
+    return
+  end
+
+  -- The chapters the book on the device has now, for D20. A book written as
+  -- one page is chapter 1 of its own (its xpointers carry no index).
+  local old_ids
+  if record and (reason == "edited" or reason == "relinked") then
+    old_ids = type(record.chapters) == "table" and record.chapters or { head.id }
+  end
+
+  local links = NotionBundle.links(bundle)
+  local count = #bundle.chapters
+  local remaining = NotionBundle.REQUEST_BUDGET
+  local failed_ids = {}
+  local chapter_index, image_index = 0, 0
+
+  local function detail(text)
+    return self:progressText(ctx.source_index, ctx.source_count,
+      ctx.page_index, ctx.page_count, ctx.title, text)
+  end
+
+  local chapters = {}
+  for index, chapter in ipairs(bundle.chapters) do
+    -- Per chapter, and dropped once the chapter is written: peak memory is
+    -- one chapter's blocks.
+    local loaded = {}
+    chapters[index] = {
+      id = chapter.file:gsub("%.xhtml$", ""),
+      file = chapter.file,
+      title = chapter.title,
+      level = chapter.level,
+      load = function()
+        chapter_index = index
+        if not self:tick(detail(T(_ "Chapter %1/%2", index, count)), false) then
+          return nil, "cancelled"
+        end
+        -- D21: the book's own budget, on top of each chapter's.
+        if remaining <= 0 then
+          stats.book_limited = stats.book_limited + 1
+          loaded.notice = _ "Not fetched: this book reached its request limit."
+          return {}
+        end
+        local blocks, meta = NotionBlockTree.fetchPage(self.api, chapter.id, {
+          max_depth = self.max_depth,
+          request_budget = math.min(self.request_budget, remaining),
+          should_abort = function() return not self.sync_alive end,
+          progress = function(requests)
+            self:tick(detail(T(_ "Chapter %1/%2 (%3)", chapter_index, count, requests)), false)
+          end,
+        })
+        remaining = remaining - (meta.requests or 0)
+        if meta.aborted or (not blocks and not self.sync_alive) then
+          return nil, "cancelled"
+        end
+        if not blocks then
+          -- D19: a visible placeholder, a failure in the summary, and a
+          -- record the next sync will not match, so the book is rebuilt.
+          logger.warn("NotionSync: no blocks for chapter", tostring(chapter.id), tostring(meta.fatal))
+          failed_ids[#failed_ids + 1] = chapter.id
+          stats.failed = stats.failed + 1
+          stats.failed_titles[#stats.failed_titles + 1] = chapter.title
+          loaded.notice = T(_ "This page could not be fetched (%1). It will be retried on the next sync.",
+            tostring(meta.fatal))
+          return {}
+        end
+        if meta.truncated then stats.truncated = stats.truncated + 1 end
+        if #meta.errors > 0 then stats.partial = stats.partial + 1 end
+        loaded.blocks = blocks
+        return NotionXhtml.collectImageURLs(blocks)
+      end,
+      render = function(image_map)
+        local doc, render_ctx = NotionXhtml.renderPage {
+          title = chapter.title,
+          blocks = loaded.blocks or {},
+          image_map = image_map,
+          references = (ctx.db_references or {})[chapter.id],
+          links = links,
+          notice = loaded.notice,
+        }
+        loaded.blocks = nil
+        for btype, n in pairs(render_ctx.unsupported or {}) do
+          stats.unsupported[btype] = (stats.unsupported[btype] or 0) + n
+        end
+        return doc, render_ctx
+      end,
+    }
+  end
+
+  local ok, err = self:writeBook {
+    title = ctx.title,
+    author = ctx.author,
+    date = head.last_edited,
+    page_id = head.id,
+    output_path = output_path,
+    chapters = chapters,
+    fetch_image = function(url) return ctx.image_manager:fetch(url) end,
+    on_progress = function()
+      image_index = image_index + 1
+      return self:tick(detail(T(_ "Chapter %1/%2, image %3", chapter_index, count, image_index)), false)
+    end,
+  }
+
+  if ok then
+    -- Recorded only after the archive was written AND verified.
+    self.storage:recordSynced(head.id, head.last_edited, ctx.filename, ctx.dir, ctx.root,
+      NotionBundle.markFailed(signature, failed_ids), ids)
+    if reason == "edited" or reason == "relinked" then
+      stats.updated = stats.updated + 1
+    else
+      stats.new = stats.new + 1
+    end
+    if old_ids then
+      -- KOReader's own data: a failure here must not cost the sync.
+      local remapped, changed_or_err, unmapped = pcall(NotionBundle.remapSidecar,
+        output_path, old_ids, ids)
+      if remapped then
+        stats.unmapped = stats.unmapped + (unmapped or 0)
+      else
+        logger.warn("NotionSync: could not move saved positions for", output_path, tostring(changed_or_err))
+      end
+    end
+  elseif err == "cancelled" then
+    stats.cancelled = true
+  else
+    logger.warn("NotionSync: book build failed for", ctx.title, tostring(err))
+    stats.failed = stats.failed + 1
+    stats.failed_titles[#stats.failed_titles + 1] = ctx.title
+  end
+end
+
 -- At most three names, then a count, so one bad run cannot push the rest of
 -- the report off the screen.
 local function abbreviated(names)
@@ -1707,6 +1957,23 @@ function NotionSync:showSyncReport(stats, image_manager)
   if #stats.orphans > 0 then
     lines[#lines + 1] = T(_ "%1 page(s) no longer in Notion, kept on device: %2",
       #stats.orphans, abbreviated(stats.orphans))
+  end
+  -- Phase 7. Read with `or`: a stats table built elsewhere may predate them.
+  local superseded = stats.superseded or {}
+  if #superseded > 0 then
+    lines[#lines + 1] = T(_ "%1 per-page book(s) replaced by a book, kept on device: %2",
+      #superseded, abbreviated(superseded))
+  end
+  local deferred_builds = stats.rebuild_deferred or {}
+  if #deferred_builds > 0 then
+    lines[#lines + 1] = T(_ "Rebuilt once closed: %1", abbreviated(deferred_builds))
+  end
+  if (stats.book_limited or 0) > 0 then
+    lines[#lines + 1] = T(_ "%1 chapter(s) not fetched: book request limit", stats.book_limited)
+  end
+  if (stats.unmapped or 0) > 0 then
+    lines[#lines + 1] = T(_ "%1 saved position(s) were in a removed chapter, left as they are",
+      stats.unmapped)
   end
 
   local unsupported = {}

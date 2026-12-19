@@ -505,6 +505,7 @@ end
 --   databases = { [id] = { { id, title }, ... } }   rows, for getAllPages
 --   pages     = { [id] = title }                     roots, for GET /v1/pages
 --   children  = { [id] = { block, ... } }            child_page / child_database
+--   content   = { [id] = { block, ... } }            other blocks, after children
 --   fail_children = { [id] = reason },
 --   on_get_page = function() end,                    hook, runs before answering
 --   truncated = { [db_id] = true },                  getAllPages hit its limit
@@ -538,7 +539,12 @@ local function world_api(world)
             world.listed[#world.listed + 1] = id
             local reason = (world.fail_children or {})[id]
             if reason then return false, reason end
-            return true, { results = (world.children or {})[id] or {}, has_more = false }
+            -- `content`: a page's other blocks, after its children; the walk
+            -- skips them and a chapter renders them.
+            local results = {}
+            for _, b in ipairs((world.children or {})[id] or {}) do results[#results + 1] = b end
+            for _, b in ipairs((world.content or {})[id] or {}) do results[#results + 1] = b end
+            return true, { results = results, has_more = false }
         end,
     }
 end
@@ -1668,12 +1674,14 @@ describe("subpage_picker", function()
         open_subpages("KB")
         local d = dialog()
         assert_eq(d.title, "Subpages of KB")
-        assert_eq(d.buttons[1][1].text, "✓ Start here")
-        assert_eq(d.buttons[2][1].text, "✓ Foundation")
-        assert_eq(d.buttons[3][1].text, "✓ Concepts (database)")
-        assert_eq(d.buttons[1][2], nil, "a page known to be empty has nothing to open")
-        assert_eq(d.buttons[2][2].text, "Subpages ›")
-        assert_eq(d.buttons[3][2], nil, "a database's rows are not offered")
+        -- Phase 7 (D14): the first row is the page's own "one book" toggle.
+        assert_eq(d.buttons[1][1].text, "   One book: KB and its subpages")
+        assert_eq(d.buttons[2][1].text, "✓ Start here")
+        assert_eq(d.buttons[3][1].text, "✓ Foundation")
+        assert_eq(d.buttons[4][1].text, "✓ Concepts (database)")
+        assert_eq(d.buttons[2][2], nil, "a page known to be empty has nothing to open")
+        assert_eq(d.buttons[3][2].text, "Subpages ›")
+        assert_eq(d.buttons[4][2], nil, "a database's rows are not offered")
         assert_eq(table.concat(listed, ","), "kb")
     end)
 
@@ -1921,5 +1929,444 @@ describe("sync_exclusions", function()
         end)
         restore()
         if not ok then error(err, 0) end
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- Bundle mode (PLAN.md Phase 7, D14-D21)
+--------------------------------------------------------------------------------
+
+local PageTreeSig = h.load_plugin("pagetree").signature
+
+-- A world with Foundation holding a child page and a database, and content
+-- that links between them.
+local function book_world()
+    local world = kb_world()
+    world.children.p2 = { page_block("p3", "Child", false), db_block("db2", "Notes") }
+    world.databases.db2 = { { "r2", "Row two" } }
+    world.content = {
+        p2 = { { type = "paragraph", id = "para", paragraph = { rich_text = {
+            { type = "mention", plain_text = "Child", href = "https://www.notion.so/p3",
+              mention = { type = "page", page = { id = "p3" } } },
+            { type = "mention", plain_text = "Start", href = "https://www.notion.so/p1",
+              mention = { type = "page", page = { id = "p1" } } },
+        } } } },
+        p3 = { { type = "paragraph", id = "para3", paragraph = { rich_text = { { plain_text = "child text" } } } } },
+    }
+    return world
+end
+
+-- Syncs with real syncBundle and a writeBook that drives the chapters'
+-- callbacks instead of writing an archive; per-page pages are only recorded.
+-- `storage` carries state from one sync to the next. Returns
+-- { pages = { [id] = ctx }, books = { { opts, docs = { [file] = xhtml } } },
+--   stats, text, storage }.
+local function sync_bundle(world, selection, storage)
+    h.Trapper.resetRecorder()
+    h.shown = {}
+    local result = { pages = {}, books = {} }
+    storage = storage or Storage:new(NS)
+    -- Books live on the fake device, so a missing one is noticed.
+    storage.outputExists = function(self, filename, dir)
+        return h.fs_find(self:getDirectory(dir) .. "/" .. filename) ~= nil
+    end
+    local s = setmetatable({
+        api = world_api(world),
+        storage = storage,
+        selected_databases = selection.databases or {},
+        selected_pages = selection.pages or {},
+        max_pages_per_database = 200,
+        max_depth = 3,
+        request_budget = 40,
+        ui = world.ui,
+        syncOnePage = function(self, ctx)
+            if ctx.bundle then return Sync.syncOnePage(self, ctx) end
+            result.pages[ctx.page.id] = ctx
+        end,
+        writeBook = function(self, opts)
+            local book = { opts = opts, docs = {}, chapters = {} }
+            result.books[#result.books + 1] = book
+            for index, chapter in ipairs(opts.chapters) do
+                -- The user dismisses the sync just before this chapter.
+                if world.cancel_at == index then self.sync_alive = false end
+                local urls, why = chapter.load()
+                if not urls then return false, why end
+                book.chapters[#book.chapters + 1] = chapter.title
+                book.docs[chapter.file] = chapter.render({})
+            end
+            if world.fail_book then return false, world.fail_book end
+            h.fake_file(opts.output_path)
+            return true
+        end,
+        showSyncReport = function(self, st, images)
+            result.stats = st
+            Sync.showSyncReport(self, st, images)
+        end,
+    }, { __index = Sync })
+    s:runSync({})
+    result.text = h.shown[#h.shown].text
+    result.storage = storage
+    return result
+end
+
+local function bundled(ids, extra)
+    local entry = { id = "kb", name = "KB", bundled = {} }
+    for _, id in ipairs(ids) do entry.bundled[id] = true end
+    for k, v in pairs(extra or {}) do entry[k] = v end
+    return { pages = { entry } }
+end
+
+describe("sync_bundles", function()
+    local restore
+    local function fresh() restore = h.reset_books(); h.fake_fs[NS] = "directory" end
+    local function done() if restore then restore() end end
+
+    local function run(fn)
+        fresh()
+        local ok, err = pcall(fn)
+        done()
+        if not ok then error(err, 0) end
+    end
+
+    -- D7 for bundle mode: a tree with nothing bundled syncs exactly as before.
+    it("leaves_a_per_page_tree_unaffected", function()
+        run(function()
+            local _, plain = sync(book_world(), KB)
+            local r = sync_bundle(book_world(), bundled({}))
+            assert_eq(#r.books, 0)
+            for id, ctx in pairs(plain) do
+                local got = r.pages[id]
+                assert_true(got ~= nil, id .. " synced")
+                assert_eq(got.dir, ctx.dir, id)
+                assert_eq(got.filename, ctx.filename, id)
+                assert_eq(got.bundle, nil, id)
+                assert_eq(PageTreeSig(got.references), PageTreeSig(ctx.references), id)
+            end
+        end)
+    end)
+
+    -- D14/D15: Foundation's book takes its 00_ book's place; its child page is
+    -- a chapter, not a book; its database stays a folder of rows (D16).
+    it("builds_a_subtree_into_its_heads_book", function()
+        run(function()
+            local r = sync_bundle(book_world(), bundled({ "p2" }))
+            assert_eq(#r.books, 1)
+            local book = r.books[1]
+            assert_eq(book.opts.output_path, NS .. "/KB/02_Foundation/00_Foundation.epub")
+            assert_eq(table.concat(book.chapters, ","), "Foundation,Child")
+            assert_eq(r.pages.p3, nil, "a chapter is not built as a page")
+            assert_true(r.pages.kb ~= nil and r.pages.p1 ~= nil, "pages outside the book are")
+            assert_eq(r.pages.r2.dir, "KB/02_Foundation/02_Notes", "the database stays a folder")
+            assert_eq(r.storage.pages.p2.path, "KB/02_Foundation/00_Foundation.epub")
+            assert_eq(table.concat(r.storage.pages.p2.chapters, ","), "p2,p3")
+            assert_eq(r.stats.new, 1)
+        end)
+    end)
+
+    it("bundles_a_whole_tree_into_the_roots_book", function()
+        run(function()
+            local r = sync_bundle(book_world(), bundled({ "kb" }))
+            assert_eq(r.books[1].opts.output_path, NS .. "/KB/00_KB.epub")
+            assert_eq(table.concat(r.books[1].chapters, ","), "KB,Start here,Foundation,Child")
+            assert_eq(r.pages.r1.dir, "KB/03_Concepts")
+            assert_contains(r.books[1].docs["c001.xhtml"], "-&gt; 03_Concepts/")
+        end)
+    end)
+
+    -- D18: links to chapters are in-book, others are unchanged.
+    it("links_chapters_and_leaves_outside_targets", function()
+        run(function()
+            local r = sync_bundle(book_world(), bundled({ "p2" }))
+            local head = r.books[1].docs["c001.xhtml"]
+            assert_contains(head, '<p><a href="c002.xhtml">-&gt; Child</a></p>')
+            assert_contains(head, '<a href="c002.xhtml">Child</a>')
+            assert_contains(head, 'href="https://www.notion.so/p1"', "Start here is not in the book")
+            assert_contains(head, "-&gt; 02_Notes/", "a database is named by its folder")
+            assert_contains(r.books[1].docs["c002.xhtml"], "child text")
+        end)
+    end)
+
+    it("rebuilds_nothing_when_nothing_changed", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local second = sync_bundle(book_world(), bundled({ "p2" }), first.storage)
+            assert_eq(#second.books, 0)
+            assert_eq(second.stats.unchanged >= 1, true)
+            assert_eq(second.stats.updated, 0)
+        end)
+    end)
+
+    it("rebuilds_the_whole_book_when_a_member_changes", function()
+        local changes = {
+            edit = function(w) w.children.p2[1].last_edited_time = "2026-03-03T00:00:00.000Z" end,
+            add = function(w) table.insert(w.children.p2, 2, page_block("p5", "New", false)) end,
+            remove = function(w) table.remove(w.children.p2, 1) end,
+            rename = function(w) w.children.p2[1].child_page.title = "Child renamed" end,
+            reorder = function(w)
+                w.children.p2 = { db_block("db2", "Notes"), page_block("p3", "Child", false) }
+            end,
+            head_edit = function(w) w.children.kb[2].last_edited_time = "2026-03-03T00:00:00.000Z" end,
+        }
+        -- Two child pages, so removing one still leaves a book.
+        local function base()
+            local w = book_world()
+            w.children.p2[#w.children.p2 + 1] = page_block("p6", "Second", false)
+            return w
+        end
+        for name, change in pairs(changes) do
+            run(function()
+                local first = sync_bundle(base(), bundled({ "p2" }))
+                local world = base()
+                change(world)
+                local second = sync_bundle(world, bundled({ "p2" }), first.storage)
+                assert_eq(#second.books, 1, name .. " rebuilds the book")
+                assert_eq(second.stats.updated, 1, name)
+            end)
+        end
+    end)
+
+    it("rebuilds_when_a_member_is_excluded", function()
+        run(function()
+            local function base()
+                local w = book_world()
+                w.children.p2[#w.children.p2 + 1] = page_block("p6", "Second", false)
+                return w
+            end
+            local first = sync_bundle(base(), bundled({ "p2" }))
+            local second = sync_bundle(base(), bundled({ "p2" }, { excluded = { p3 = true } }), first.storage)
+            assert_eq(#second.books, 1)
+            assert_eq(table.concat(second.books[1].chapters, ","), "Foundation,Second")
+        end)
+    end)
+
+    -- A bundled page left with no page under it is a book of one: it syncs as
+    -- the page it is, at the same path.
+    it("a_book_left_with_one_page_syncs_as_that_page", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local world = book_world()
+            table.remove(world.children.p2, 1)
+            local second = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(#second.books, 0)
+            assert_eq(second.pages.p2.dir, "KB/02_Foundation")
+            assert_eq(second.pages.p2.filename, "00_Foundation.epub")
+        end)
+    end)
+
+    -- D19: the book is built with a visible placeholder, the page is a failure
+    -- in the summary, and the next sync rebuilds it.
+    it("a_member_that_cannot_be_fetched_is_a_placeholder_chapter", function()
+        run(function()
+            local world = book_world()
+            world.fail_children = { p3 = "HTTP 502" }
+            local r = sync_bundle(world, bundled({ "p2" }))
+            assert_eq(#r.books, 1)
+            assert_contains(r.books[1].docs["c002.xhtml"], "could not be fetched (HTTP 502)")
+            assert_contains(r.books[1].docs["c002.xhtml"], 'class="ns-placeholder"')
+            assert_eq(r.stats.failed, 1)
+            assert_contains(r.text, "Failed: Child")
+            assert_true(r.storage.pages.p2 ~= nil, "the book is recorded")
+            local again = sync_bundle(book_world(), bundled({ "p2" }), r.storage)
+            assert_eq(#again.books, 1, "retried on the next sync")
+            assert_eq(again.stats.failed, 0)
+        end)
+    end)
+
+    it("a_failed_build_keeps_the_old_record", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local before = first.storage.pages.p2.refs
+            local world = book_world()
+            world.children.p2[1].last_edited_time = "2026-03-03T00:00:00.000Z"
+            world.fail_book = "archive error"
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(r.storage.pages.p2.refs, before)
+            assert_contains(r.text, "Failed: Foundation")
+        end)
+    end)
+
+    -- D17: the per-page books of pages now in the book stay, with their
+    -- records, and are reported until deleted; never as "no longer in Notion".
+    it("reports_per_page_books_replaced_by_the_book", function()
+        run(function()
+            local storage = Storage:new(NS)
+            storage.pages.p2 = { last_edited = EDITED, path = "KB/02_Foundation/00_Foundation.epub", root = "kb" }
+            storage.pages.p3 = { last_edited = EDITED, path = "KB/02_Foundation/01_Child.epub", root = "kb" }
+            h.fake_file(at "KB/02_Foundation/00_Foundation.epub")
+            h.fake_file(at "KB/02_Foundation/01_Child.epub")
+            local r = sync_bundle(book_world(), bundled({ "p2" }), storage)
+            assert_eq(#r.books, 1, "switching rebuilds the head's book as the bundle")
+            assert_eq(r.stats.updated, 1)
+            assert_contains(r.text, "1 per-page book(s) replaced by a book, kept on device: 01_Child.epub")
+            assert_not_contains(r.text, "no longer in Notion")
+            assert_true(has "KB/02_Foundation/01_Child.epub", "never deleted")
+            assert_true(r.storage.pages.p3 ~= nil, "its record is kept")
+
+            -- Deleted by the user: the line goes, and so does the record.
+            h.fake_fs[at "KB/02_Foundation/01_Child.epub"] = nil
+            local again = sync_bundle(book_world(), bundled({ "p2" }), r.storage)
+            assert_not_contains(again.text, "replaced by a book")
+            assert_eq(again.storage.pages.p3, nil)
+        end)
+    end)
+
+    it("switching_back_rebuilds_pages_and_reuses_kept_books", function()
+        run(function()
+            local storage = Storage:new(NS)
+            storage.pages.p3 = { last_edited = EDITED, path = "KB/02_Foundation/01_Child.epub", root = "kb" }
+            h.fake_file(at "KB/02_Foundation/01_Child.epub")
+            local first = sync_bundle(book_world(), bundled({ "p2" }), storage)
+            local back = sync_bundle(book_world(), bundled({}), first.storage)
+            assert_eq(#back.books, 0)
+            assert_true(back.pages.p2 ~= nil and back.pages.p3 ~= nil)
+            assert_eq(back.pages.p3.filename, "01_Child.epub")
+        end)
+    end)
+
+    -- D20: positions follow their chapters after a rebuild.
+    it("moves_saved_positions_after_a_chapter_is_inserted_before", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local book = NS .. "/KB/02_Foundation/00_Foundation.epub"
+            h.sidecars[book] = { last_xpointer = "/body/DocFragment[2]/body/p[1]/text().0" }
+            local world = book_world()
+            table.insert(world.children.p2, 1, page_block("p5", "Inserted", false))
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(table.concat(r.books[1].chapters, ","), "Foundation,Inserted,Child")
+            assert_eq(h.sidecars[book].last_xpointer, "/body/DocFragment[3]/body/p[1]/text().0")
+            assert_eq(table.concat(r.storage.pages.p2.chapters, ","), "p2,p5,p3")
+        end)
+    end)
+
+    it("reports_positions_left_in_a_removed_chapter", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local book = NS .. "/KB/02_Foundation/00_Foundation.epub"
+            h.sidecars[book] = { last_xpointer = "/body/DocFragment[2]/body/p[1]" }
+            local world = book_world()
+            table.remove(world.children.p2, 1)
+            table.insert(world.children.p2, 1, page_block("p5", "Other", false))
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_contains(r.text, "1 saved position(s) were in a removed chapter")
+        end)
+    end)
+
+    it("does_not_rebuild_a_book_open_in_the_reader", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local world = book_world()
+            world.children.p2[1].last_edited_time = "2026-03-03T00:00:00.000Z"
+            world.ui = { document = { file = NS .. "/KB/02_Foundation/00_Foundation.epub" } }
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_eq(#r.books, 0)
+            assert_contains(r.text, "Rebuilt once closed: Foundation")
+            -- Closed: rebuilt on the next sync.
+            world.ui = nil
+            local again = sync_bundle(world, bundled({ "p2" }), r.storage)
+            assert_eq(#again.books, 1)
+        end)
+    end)
+
+    -- D21: a book's own budget; chapters past it are visible placeholders.
+    it("stops_fetching_at_the_books_request_budget", function()
+        run(function()
+            local world = { pages = { kb = "KB" }, children = { kb = {} } }
+            for i = 1, 405 do
+                world.children.kb[i] = page_block("q" .. i, "Leaf " .. i, false)
+            end
+            local r = sync_bundle(world, bundled({ "kb" }))
+            assert_eq(#r.books, 1)
+            assert_eq(#r.books[1].chapters, 406)
+            -- The root's own fetch is chapter 1; 400 requests reach chapter 400.
+            assert_eq(r.stats.book_limited, 6)
+            assert_contains(r.books[1].docs["c406.xhtml"], "reached its request limit")
+            assert_not_contains(r.books[1].docs["c400.xhtml"], "reached its request limit")
+            assert_contains(r.text, "6 chapter(s) not fetched: book request limit")
+        end)
+    end)
+
+    it("a_cancel_mid_book_keeps_the_old_record", function()
+        run(function()
+            local first = sync_bundle(book_world(), bundled({ "p2" }))
+            local before = first.storage.pages.p2.refs
+            local world = book_world()
+            world.children.p2[1].last_edited_time = "2026-03-03T00:00:00.000Z"
+            world.cancel_at = 2
+            local r = sync_bundle(world, bundled({ "p2" }), first.storage)
+            assert_true(r.stats.cancelled)
+            assert_contains(r.text, "Sync cancelled")
+            assert_eq(r.storage.pages.p2.refs, before)
+        end)
+    end)
+end)
+
+describe("bundle_picker", function()
+    local function root_page(id, title)
+        return { id = id, parent = { type = "workspace", workspace = true }, properties = title_props(title) }
+    end
+    local KIDS = {
+        kb = { page_block("p1", "Start here", false), page_block("p2", "Foundation", true) },
+        p2 = { page_block("p3", "Child", true) },
+        p3 = { page_block("p4", "Deep", false) },
+    }
+    local function open(selected)
+        h.shown = {}
+        local saved = {}
+        local s = setmetatable({
+            api = {
+                getRootPages = function() return true, { root_page("kb", "KB") }, false end,
+                getPageTitle = NotionAPI.getPageTitle,
+                getBlockChildren = function(_, id)
+                    return true, { results = KIDS[id] or {}, has_more = false }
+                end,
+            },
+            settings = { saveSetting = function(_, k, v) saved[k] = v end, flush = function() end },
+            selected_pages = selected,
+            selected_databases = {},
+        }, { __index = Sync })
+        s:showPageSelector()
+        return s, saved
+    end
+    local function dialog() return h.shown[#h.shown] end
+    local function row(needle)
+        for _, r in ipairs(dialog().buttons) do
+            if r[1].text:find(needle, 1, true) then return r end
+        end
+        error("no row matching " .. needle)
+    end
+
+    it("toggles_a_subtree_into_one_book_and_saves_it", function()
+        local _, saved = open({ { id = "kb", name = "KB" } })
+        row("KB")[2].callback()
+        row("Foundation")[2].callback()
+        assert_eq(dialog().buttons[1][1].text, "   One book: Foundation and its subpages")
+        dialog().buttons[1][1].callback()
+        assert_eq(dialog().buttons[1][1].text, "✓ One book: Foundation and its subpages")
+        row("Back")[1].callback()
+        row("Back")[1].callback()
+        assert_eq(row("KB")[2].text, "1 book(s) ›")
+        row("Save")[1].callback()
+        assert_eq(saved.selected_pages[1].bundled.p2, true)
+    end)
+
+    -- D14: the outermost book wins, so a page inside one says so.
+    it("shows_the_book_a_page_is_already_in", function()
+        open({ { id = "kb", name = "KB", bundled = { p2 = true } } })
+        row("KB")[2].callback()
+        row("Foundation")[2].callback()
+        row("Child")[2].callback()
+        assert_eq(dialog().buttons[1][1].text, "In the book of Foundation")
+        assert_eq(dialog().buttons[1][1].enabled, false)
+    end)
+
+    it("untoggling_removes_the_set", function()
+        local _, saved = open({ { id = "kb", name = "KB", bundled = { p2 = true } } })
+        row("KB")[2].callback()
+        row("Foundation")[2].callback()
+        dialog().buttons[1][1].callback()
+        row("Back")[1].callback()
+        row("Back")[1].callback()
+        row("Save")[1].callback()
+        assert_eq(saved.selected_pages[1].bundled, nil)
     end)
 end)
