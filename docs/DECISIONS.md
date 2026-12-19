@@ -77,3 +77,22 @@ Context: D2's cost (a reorder renames files) paid before release. Detail in
   be reported as deleted first).
   Known limit: an excluded subtree is not walked, so if an ancestor of it is
   renamed its old records no longer match the new prefix and are reported.
+
+---
+
+## 2026-12-19: Excluding subpages (Phase 6, D13)
+
+Context: D4 stores ticked roots plus *excluded* ids; Phase 6 adds the picker
+for them. Detail in `docs/PLAN.md` Phase 6.
+
+- **D13. Exclusion drills down to any depth, opened by a narrow "Subpages ›"
+  button on each ticked row; every level edits the root's one `excluded`
+  set.** Chosen by the maintainer. Each level is one listing of the page's
+  `child_page` / `child_database` blocks, in Notion's order; an excluded child
+  and a database offer nothing to open. Ids are compared normalised
+  everywhere, and the selection is copied until Save.
+  Rejected: one level only (a deep subpage could be left out only with its
+  whole branch); long-press to open (KOReader supports `hold_callback`, but
+  nothing on screen would show the action exists).
+  Reversal trigger: the button's share of the row truncates too many page
+  names to be usable.

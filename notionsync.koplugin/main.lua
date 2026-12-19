@@ -27,6 +27,10 @@ local NotionPageTree = dofile(plugin_dir .. "pagetree.lua")
 local NotionRelocate = dofile(plugin_dir .. "relocate.lua")
 local ImageManager = dofile(plugin_dir .. "imagemanager.lua")
 
+-- Notion ids compared without dashes or case: the API returns them dashed, but
+-- a hand-edited selection or a pasted link may not be.
+local id_key = NotionAPI.idKey
+
 local NotionSync = WidgetContainer:extend {
   name = "notionsync",
   is_doc_only = false,
@@ -420,6 +424,58 @@ function NotionSync:showSaveDirPicker()
   UIManager:show(path_chooser)
 end
 
+-- Width of a picker dialog and of the narrow "Subpages" button beside a row.
+-- ButtonDialog's own default (0.9 of the shorter screen side), set explicitly
+-- because a button's width is in pixels and the narrow one needs a share of it.
+local function picker_widths()
+  local screen = Device.screen
+  local width = math.floor(math.min(screen:getWidth(), screen:getHeight()) * 0.9)
+  return width, math.floor(width * 0.3)
+end
+
+-- Rebuilds a picker dialog after a toggle, where the old one was scrolled to:
+-- a list taller than the screen scrolls (ButtonDialog wraps it in a
+-- ScrollableContainer), and starting over at the top after every tap would
+-- make a long list unusable.
+local function replace_dialog(old, new)
+  local offset = old and old:getScrolledOffset()
+  if old then UIManager:close(old) end
+  new:setScrolledOffset(offset)
+  UIManager:show(new)
+  return new
+end
+
+-- D4 `excluded` sets, compared normalised: one edited by hand may hold an id
+-- undashed or in upper case. A value other than true (false, from a hand edit)
+-- does not exclude, as in collectSources.
+local function is_excluded(set, id)
+  local key = id_key(id)
+  for k, on in pairs(type(set) == "table" and set or {}) do
+    if on == true and id_key(k) == key then return true end
+  end
+  return false
+end
+
+local function count_excluded(set)
+  local n = 0
+  for _, on in pairs(type(set) == "table" and set or {}) do
+    if on == true then n = n + 1 end
+  end
+  return n
+end
+
+-- Every spelling of the id is removed first, so re-ticking a page excluded by
+-- hand under an undashed id really includes it again.
+local function set_excluded(entry, id, on)
+  local set = type(entry.excluded) == "table" and entry.excluded or {}
+  local key = id_key(id)
+  for k in pairs(set) do
+    if id_key(k) == key then set[k] = nil end
+  end
+  if on then set[id] = true end
+  entry.excluded = next(set) ~= nil and set or nil
+end
+
 -- A list of toggles in a ButtonDialog, shared by the database and page pickers.
 --
 -- spec = {
@@ -428,7 +484,14 @@ end
 --   selected = the current selection; entries are copied whole, so a page
 --              keeps its `excluded` set across a re-save,
 --   on_save  = function(selection) end,
+--   open     = function(entry, back) end, optional: a ticked row gets a
+--              button that calls it with its selection entry; `back` redraws
+--              this list,
+--   open_label = function(entry) -> text, for that button,
 -- }
+--
+-- The selection is copied, `excluded` sets included, so nothing a sub-list
+-- changes reaches the settings until Save; leaving without saving drops it.
 --
 -- Sorted here rather than by the API: /v1/search's sort options are narrow and
 -- a wrong key is a 400 that would break the picker outright. Sorting by name
@@ -451,7 +514,14 @@ function NotionSync:showToggleList(spec)
   end
   for i, entry in ipairs(spec.selected or {}) do
     local copy = {}
-    for k, v in pairs(entry) do copy[k] = v end
+    for k, v in pairs(entry) do
+      if type(v) == "table" then
+        local inner = {}
+        for ik, iv in pairs(v) do inner[ik] = iv end
+        v = inner
+      end
+      copy[k] = v
+    end
     chosen[i] = copy
     if not listed[NotionAPI.idKey(entry.id)] then
       local name = type(entry.name) == "string" and entry.name ~= "" and entry.name
@@ -469,27 +539,41 @@ function NotionSync:showToggleList(spec)
     end
   end
 
+  -- An entry unticked in this list, kept so ticking it again restores it whole
+  -- (its `excluded` set included) rather than as a bare { id, name }.
+  local dropped = {}
+
+  local width, open_width = picker_widths()
   local dialog
   local function show()
-    if dialog then UIManager:close(dialog) end
-
     -- ButtonDialog takes a 2D array: each button is a row of its own.
     local buttons = {}
     for _, item in ipairs(rows) do
-      buttons[#buttons + 1] = {
+      local index = position(item.id)
+      local row = {
         {
-          text = (position(item.id) and "✓ " or "   ") .. (item.label or item.name),
+          text = (index and "✓ " or "   ") .. (item.label or item.name),
           callback = function()
-            local index = position(item.id)
-            if index then
-              table.remove(chosen, index)
+            local at = position(item.id)
+            if at then
+              dropped[NotionAPI.idKey(item.id)] = table.remove(chosen, at)
             else
-              chosen[#chosen + 1] = item.entry or { id = item.id, name = item.name }
+              chosen[#chosen + 1] = dropped[NotionAPI.idKey(item.id)] or item.entry
+                or { id = item.id, name = item.name }
             end
             show()
           end,
         },
       }
+      if index and spec.open then
+        local entry = chosen[index]
+        row[2] = {
+          text = spec.open_label(entry),
+          width = open_width,
+          callback = function() spec.open(entry, show) end,
+        }
+      end
+      buttons[#buttons + 1] = row
     end
     buttons[#buttons + 1] = { { text = "──────────", enabled = false } }
     buttons[#buttons + 1] = {
@@ -502,11 +586,102 @@ function NotionSync:showToggleList(spec)
       },
     }
 
-    dialog = ButtonDialog:new {
+    dialog = replace_dialog(dialog, ButtonDialog:new {
       title = spec.title,
+      width = width,
       buttons = buttons,
+    })
+  end
+
+  show()
+end
+
+-- D4: the children of one page in a selected tree, to untick the ones left out.
+--
+-- One listing (every cursor page), not a walk: a level costs one request, and
+-- a ticked child page with subpages can be opened in turn. Every level edits
+-- the same `entry.excluded`, the root's, because that is the one set the walk
+-- reads. Listed in Notion's order, which is the order the books are numbered.
+--
+-- An excluded child offers no "Subpages" button: its whole subtree is left
+-- out already. `back` redraws the list this one was opened from, so its
+-- excluded count is current; tapping outside goes back the same way.
+--
+-- Online-checked again: the picker may have been open long enough for Wi-Fi
+-- to go off.
+function NotionSync:showSubpages(entry, page_id, title, back)
+  NetworkMgr:runWhenOnline(function()
+    self:listSubpages(entry, page_id, title, back)
+  end)
+end
+
+function NotionSync:listSubpages(entry, page_id, title, back)
+  UIManager:show(InfoMessage:new {
+    text = _ "Fetching subpages...",
+    timeout = 2,
+  })
+  local kids, reason = NotionPageTree.listChildren(self.api, page_id)
+  if not kids then
+    UIManager:show(InfoMessage:new {
+      text = T(_ "Failed to fetch subpages: %1", reason),
+      timeout = 3,
+    })
+    return
+  end
+  if #kids == 0 then
+    UIManager:show(InfoMessage:new {
+      text = T(_ "%1 has no subpages.", title),
+      timeout = 3,
+    })
+    return
+  end
+
+  local width, open_width = picker_widths()
+  local dialog
+  local function show()
+    local buttons = {}
+    -- Not `for _, kid`: that would shadow gettext inside the loop.
+    for i = 1, #kids do
+      local kid = kids[i]
+      local out = is_excluded(entry.excluded, kid.id)
+      local name = kid.kind == "database" and T(_ "%1 (database)", kid.title) or kid.title
+      local row = {
+        {
+          text = (out and "   " or "✓ ") .. name,
+          callback = function()
+            set_excluded(entry, kid.id, not is_excluded(entry.excluded, kid.id))
+            show()
+          end,
+        },
+      }
+      -- has_children is true for any page with content (notion-api-facts.md),
+      -- so only a page known to be empty goes without the button.
+      if not out and kid.kind == "page" and kid.has_children ~= false then
+        row[2] = {
+          text = _ "Subpages ›",
+          width = open_width,
+          callback = function() self:showSubpages(entry, kid.id, kid.title, show) end,
+        }
+      end
+      buttons[#buttons + 1] = row
+    end
+    buttons[#buttons + 1] = { { text = "──────────", enabled = false } }
+    buttons[#buttons + 1] = {
+      {
+        text = _ "‹ Back",
+        callback = function()
+          UIManager:close(dialog)
+          back()
+        end,
+      },
     }
-    UIManager:show(dialog)
+
+    dialog = replace_dialog(dialog, ButtonDialog:new {
+      title = T(_ "Subpages of %1", title),
+      width = width,
+      buttons = buttons,
+      tap_close_callback = back,
+    })
   end
 
   show()
@@ -601,6 +776,17 @@ function NotionSync:showPageSelector()
       title = truncated and _ "Select Pages (list incomplete)" or _ "Select Pages",
       items = items,
       selected = self.selected_pages,
+      -- D4: a ticked page's subpages can be left out; Save stores them as its
+      -- `excluded` set.
+      open = function(entry, back)
+        local name = type(entry.name) == "string" and entry.name ~= "" and entry.name
+          or tostring(entry.id)
+        self:showSubpages(entry, entry.id, name, back)
+      end,
+      open_label = function(entry)
+        local n = count_excluded(entry.excluded)
+        return n > 0 and T(_ "%1 excluded ›", n) or _ "Subpages ›"
+      end,
       on_save = function(selection)
         self.selected_pages = selection
         self.settings:saveSetting("selected_pages", selection)
@@ -830,10 +1016,8 @@ end
 -- one is skipped and reported. State is keyed by page id with a single path, so
 -- syncing both would flip the record between two paths every run.
 --
--- Ids are compared without dashes: the API returns them dashed, but a hand-
--- edited selection or a pasted link may not be.
-local id_key = NotionAPI.idKey
-
+-- Ids are compared without dashes (id_key, at the top of the file): the API
+-- returns them dashed, but a hand-edited selection or a pasted link may not be.
 function NotionSync:claim(run, id, title)
   local key = id_key(id)
   if run.claimed[key] then

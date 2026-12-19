@@ -113,7 +113,14 @@ M.made_paths = {}
 -- Device.home_dir is /mnt/us on Kindle, /mnt/onboard on Kobo, and nil on generic
 -- desktop builds. Defaults to the Kindle value because that is the target device;
 -- tests set M.device.home_dir directly to exercise the other branches.
-M.device = { home_dir = "/mnt/us" }
+-- screen: KOReader's Device.screen, here a Kindle Colorsoft's portrait size.
+M.device = {
+    home_dir = "/mnt/us",
+    screen = {
+        getWidth = function() return 1264 end,
+        getHeight = function() return 1680 end,
+    },
+}
 
 --------------------------------------------------------------------------------
 -- lfs: no real luafilesystem available locally, so this is a programmable fake.
@@ -616,6 +623,12 @@ local WIDGET_EXTRAS = {
     ["ui/widget/inputdialog"] = {
         onShowKeyboard = function() end,
         onCloseKeyboard = function() end,
+    },
+    -- v2026.07.1: nil / a no-op unless the dialog is taller than the screen and
+    -- scrolls, which a stub never is.
+    ["ui/widget/buttondialog"] = {
+        getScrolledOffset = function() return nil end,
+        setScrolledOffset = function() end,
     },
 }
 

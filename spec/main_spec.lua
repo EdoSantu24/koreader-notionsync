@@ -534,6 +534,8 @@ local function world_api(world)
         end,
         getBlockChildren = function(_, id)
             world.listings = (world.listings or 0) + 1
+            world.listed = world.listed or {}
+            world.listed[#world.listed + 1] = id
             local reason = (world.fail_children or {})[id]
             if reason then return false, reason end
             return true, { results = (world.children or {})[id] or {}, has_more = false }
@@ -1592,5 +1594,238 @@ describe("sync_orphans", function()
         local _, _, _, text = sync_books(kb_world(), KB, { gone = "KB/05_Gone.epub" },
             { max_pages = 1 })
         assert_not_contains(text, "no longer in Notion")
+    end)
+end)
+
+--------------------------------------------------------------------------------
+-- excluding subpages (PLAN.md Phase 6)
+--------------------------------------------------------------------------------
+
+describe("subpage_picker", function()
+    local function root_page(id, title)
+        return { id = id, parent = { type = "workspace", workspace = true },
+            properties = title_props(title) }
+    end
+
+    -- children = { [page_id] = { block, ... } }; fail = { [page_id] = reason }.
+    -- Returns the instance, what was saved and the ids listed.
+    local function open(selected, children, fail)
+        h.shown = {}
+        local saved, listed = {}, {}
+        local s = setmetatable({
+            api = {
+                getRootPages = function()
+                    return true, { root_page("kb", "KB"), root_page("x", "Other") }, false
+                end,
+                getPageTitle = NotionAPI.getPageTitle,
+                getBlockChildren = function(_, id)
+                    listed[#listed + 1] = id
+                    if (fail or {})[id] then return false, fail[id] end
+                    return true, { results = (children or {})[id] or {}, has_more = false }
+                end,
+            },
+            settings = {
+                saveSetting = function(_, key, value) saved[key] = value end,
+                flush = function() end,
+            },
+            selected_pages = selected,
+            selected_databases = {},
+        }, { __index = Sync })
+        s:showPageSelector()
+        return s, saved, listed
+    end
+
+    local KIDS = {
+        kb = {
+            page_block("p1", "Start here", false),
+            page_block("p2", "Foundation", true),
+            db_block("db1", "Concepts"),
+        },
+        p2 = { page_block("p3", "Child", false) },
+    }
+
+    local function dialog() return h.shown[#h.shown] end
+    local function row(needle)
+        for _, r in ipairs(dialog().buttons) do
+            if r[1].text:find(needle, 1, true) then return r end
+        end
+        error("no row matching " .. needle)
+    end
+    local function tap(needle) row(needle)[1].callback() end
+    local function open_subpages(needle) row(needle)[2].callback() end
+    local function back() tap("Back") end
+    local function save() tap("Save") end
+
+    it("offers_subpages_only_on_a_ticked_page", function()
+        open({ { id = "kb", name = "KB" } }, KIDS)
+        assert_eq(row("KB")[2].text, "Subpages ›")
+        assert_true(row("KB")[2].width < dialog().width, "the open button is narrow")
+        assert_eq(row("Other")[2], nil)
+    end)
+
+    it("lists_children_in_notion_order_with_one_request", function()
+        local _, _, listed = open({ { id = "kb", name = "KB" } }, KIDS)
+        open_subpages("KB")
+        local d = dialog()
+        assert_eq(d.title, "Subpages of KB")
+        assert_eq(d.buttons[1][1].text, "✓ Start here")
+        assert_eq(d.buttons[2][1].text, "✓ Foundation")
+        assert_eq(d.buttons[3][1].text, "✓ Concepts (database)")
+        assert_eq(d.buttons[1][2], nil, "a page known to be empty has nothing to open")
+        assert_eq(d.buttons[2][2].text, "Subpages ›")
+        assert_eq(d.buttons[3][2], nil, "a database's rows are not offered")
+        assert_eq(table.concat(listed, ","), "kb")
+    end)
+
+    it("saves_an_unticked_child_as_excluded", function()
+        local s, saved = open({ { id = "kb", name = "KB" } }, KIDS)
+        open_subpages("KB")
+        tap("Start here")
+        assert_eq(row("Start here")[1].text, "   Start here")
+        back()
+        assert_eq(row("KB")[2].text, "1 excluded ›")
+        save()
+        assert_true(saved.selected_pages[1].excluded.p1)
+        assert_eq(s.selected_pages, saved.selected_pages)
+    end)
+
+    it("reticking_a_child_includes_it_again", function()
+        local _, saved = open({ { id = "kb", name = "KB" } }, KIDS)
+        open_subpages("KB")
+        tap("Start here")
+        tap("Start here")
+        back()
+        save()
+        assert_eq(saved.selected_pages[1].excluded, nil)
+    end)
+
+    -- A hand-edited set may hold the id undashed and upper-case.
+    it("handles_a_hand_edited_undashed_id", function()
+        local kids = { kb = { page_block("ab-cd", "Child", false) } }
+        local _, saved = open({ { id = "kb", name = "KB", excluded = { ABCD = true } } }, kids)
+        assert_eq(row("KB")[2].text, "1 excluded ›")
+        open_subpages("KB")
+        assert_eq(row("Child")[1].text, "   Child", "shown as excluded")
+        tap("Child")
+        back()
+        save()
+        assert_eq(saved.selected_pages[1].excluded, nil, "every spelling is removed")
+    end)
+
+    it("drills_down_into_a_child_page", function()
+        local _, saved, listed = open({ { id = "kb", name = "KB" } }, KIDS)
+        open_subpages("KB")
+        open_subpages("Foundation")
+        assert_eq(dialog().title, "Subpages of Foundation")
+        tap("Child")
+        back()
+        assert_eq(dialog().title, "Subpages of KB")
+        back()
+        assert_eq(row("KB")[2].text, "1 excluded ›")
+        save()
+        assert_true(saved.selected_pages[1].excluded.p3, "kept in the root's one set")
+        assert_eq(table.concat(listed, ","), "kb,p2")
+    end)
+
+    -- Its whole subtree is out already.
+    it("an_excluded_child_cannot_be_opened", function()
+        open({ { id = "kb", name = "KB", excluded = { p2 = true } } }, KIDS)
+        open_subpages("KB")
+        assert_eq(row("Foundation")[2], nil)
+    end)
+
+    -- Tapping outside a sub-list goes back to the list it came from.
+    it("tapping_outside_goes_back", function()
+        open({ { id = "kb", name = "KB" } }, KIDS)
+        open_subpages("KB")
+        tap("Start here")
+        dialog().tap_close_callback()
+        assert_eq(dialog().title, "Select Pages")
+        assert_eq(row("KB")[2].text, "1 excluded ›")
+    end)
+
+    -- The selection is copied: leaving without Save changes nothing.
+    it("changes_nothing_until_saved", function()
+        local s = open({ { id = "kb", name = "KB", excluded = { p2 = true } } }, KIDS)
+        open_subpages("KB")
+        tap("Start here")
+        tap("Foundation")
+        assert_true(s.selected_pages[1].excluded.p2)
+        assert_eq(s.selected_pages[1].excluded.p1, nil)
+    end)
+
+    -- Unticking a page and ticking it again in one visit keeps its exclusions.
+    it("reticking_a_root_keeps_its_exclusions", function()
+        local _, saved = open({ { id = "kb", name = "KB", excluded = { p1 = true } } }, KIDS)
+        tap("KB")
+        tap("KB")
+        save()
+        assert_true(saved.selected_pages[1].excluded.p1)
+    end)
+
+    it("reports_a_failed_listing", function()
+        open({ { id = "kb", name = "KB" } }, KIDS, { kb = "rate_limited" })
+        open_subpages("KB")
+        assert_contains(dialog().text, "Failed to fetch subpages: rate_limited")
+    end)
+
+    it("says_when_a_page_has_no_subpages", function()
+        open({ { id = "kb", name = "KB" } }, {})
+        open_subpages("KB")
+        assert_contains(dialog().text, "KB has no subpages")
+    end)
+end)
+
+describe("sync_exclusions", function()
+    -- The excluded book stays where it is, costs no request, and is counted
+    -- as excluded rather than reported as gone (D4, D6).
+    it("an_excluded_subtree_is_kept_counted_and_not_listed", function()
+        local world = kb_world()
+        local _, by_id, stats, text, storage = sync_books(world,
+            { pages = { { id = "kb", name = "KB", excluded = { p2 = true } } } },
+            {
+                p1 = "KB/01_Start_here.epub",
+                p2 = "KB/02_Foundation/00_Foundation.epub",
+                p3 = "KB/02_Foundation/01_Child.epub",
+            })
+        assert_eq(count(world.listed, "p2"), 0, "no request for the excluded subtree")
+        assert_eq(by_id.p2, nil)
+        assert_eq(by_id.p3, nil)
+        assert_eq(stats.excluded, 1)
+        assert_contains(text, "1 subpage(s) excluded")
+        assert_not_contains(text, "no longer in Notion")
+        assert_true(has "KB/02_Foundation/00_Foundation.epub")
+        assert_true(has "KB/02_Foundation/01_Child.epub")
+        assert_true(storage.pages.p3 ~= nil, "its record is kept")
+        assert_eq(stats.moved, 0)
+    end)
+
+    -- An id hand-edited undashed excludes in the sync too.
+    it("honours_a_hand_edited_undashed_id", function()
+        local world = kb_world()
+        world.children.kb[2] = page_block("ab-cd", "Foundation", true)
+        world.children["ab-cd"] = world.children.p2
+        local _, by_id, stats = sync(world,
+            { pages = { { id = "kb", name = "KB", excluded = { ABCD = true } } } })
+        assert_eq(by_id["ab-cd"], nil)
+        assert_eq(count(world.listed, "ab-cd"), 0)
+        assert_eq(stats.excluded, 1)
+    end)
+
+    -- Re-including brings it back at the same numbered path: excluding left a
+    -- gap, so nothing was renumbered either way.
+    it("reincluding_restores_the_same_paths_without_renames", function()
+        local books = {
+            p1 = "KB/01_Start_here.epub",
+            p2 = "KB/02_Foundation/00_Foundation.epub",
+            p3 = "KB/02_Foundation/01_Child.epub",
+            r1 = "KB/03_Concepts/Row_one.epub",
+        }
+        local _, by_id, stats, text = sync_books(kb_world(), KB, books)
+        assert_eq(stats.moved, 0)
+        assert_not_contains(text, "renamed or moved")
+        assert_eq(by_id.p2.dir .. "/" .. by_id.p2.filename, books.p2)
+        assert_eq(by_id.p3.dir .. "/" .. by_id.p3.filename, books.p3)
+        assert_eq(by_id.p1.dir .. "/" .. by_id.p1.filename, books.p1)
     end)
 end)

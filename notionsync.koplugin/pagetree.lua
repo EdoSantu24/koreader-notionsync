@@ -94,6 +94,69 @@ local function title_of(block)
   return "Untitled"
 end
 
+-- As NotionAPI.idKey: ids compared without dashes and case. A hand-edited
+-- `excluded` set may hold an id in either form.
+local function id_key(id)
+  return (tostring(id or ""):gsub("-", ""):lower())
+end
+
+-- Requests one listing may make on its own (the picker's): 100 children per
+-- request. Bounds a server that kept returning has_more with a fresh cursor.
+PageTree.LIST_REQUEST_CAP = 20
+
+-- listChildren(api, block_id, request) -> kids or nil, reason, failed
+--
+-- Every child_page / child_database under block_id, in Notion's order, across
+-- all cursor pages, as { kind, id, title, last_edited, has_children }. All or
+-- nothing: a partial list would number siblings with the wrong width.
+--
+-- `request(fn)` runs one API call and returns its result, or nil plus a reason
+-- and whether it was an API failure (rather than a stop). The walk passes its
+-- own, which counts the budget and checks for abort; without one, a listing
+-- stops after LIST_REQUEST_CAP requests.
+--
+-- The cursor check is `type(cursor) == "string"`, not a truthiness test:
+-- KOReader's rapidjson decodes JSON null to a lightuserdata sentinel, so
+-- `if res.next_cursor then` is TRUE on the last page (see blocktree.lua).
+function PageTree.listChildren(api, block_id, request)
+  if not request then
+    local made = 0
+    request = function(fn)
+      if made >= PageTree.LIST_REQUEST_CAP then return nil, "too many subpages" end
+      made = made + 1
+      local ok, res = fn()
+      if not ok then return nil, tostring(res), true end
+      return res
+    end
+  end
+
+  local kids, cursor = {}, nil
+  while true do
+    local res, reason, failed = request(function()
+      return api:getBlockChildren(block_id, cursor)
+    end)
+    if not res then return nil, reason, failed end
+
+    for _, block in ipairs(type(res.results) == "table" and res.results or {}) do
+      local kind = type(block) == "table" and KINDS[block.type]
+      if kind and block.id ~= nil then
+        kids[#kids + 1] = {
+          kind = kind,
+          id = block.id,
+          title = title_of(block),
+          last_edited = block.last_edited_time,
+          has_children = block.has_children,
+        }
+      end
+    end
+
+    cursor = res.next_cursor
+    if type(cursor) ~= "string" or cursor == "" then cursor = nil end
+    if res.has_more ~= true or not cursor then break end
+  end
+  return kids
+end
+
 -- walk(api, storage, root_id, opts) -> nodes, meta
 --
 -- opts = {
@@ -131,7 +194,12 @@ function PageTree.walk(api, storage, root_id, opts)
   local max_nodes = opts.max_nodes or PageTree.DEFAULT_MAX_NODES
   local budget = opts.request_budget or PageTree.DEFAULT_REQUEST_BUDGET
   local max_path = opts.max_path_bytes or PageTree.MAX_PATH_BYTES
-  local excluded = opts.excluded or {}
+  -- Keyed normalised, so an id hand-edited into the settings file undashed or
+  -- in upper case still matches the dashed id on the child_page block.
+  local excluded = {}
+  for id, on in pairs(type(opts.excluded) == "table" and opts.excluded or {}) do
+    if on then excluded[id_key(id)] = true end
+  end
 
   local meta = {
     requests = 0,
@@ -165,39 +233,8 @@ function PageTree.walk(api, storage, root_id, opts)
     return res
   end
 
-  -- Every child_page / child_database under block_id, in order, across all
-  -- cursor pages. All or nothing: a partial list would number siblings with
-  -- the wrong width.
-  --
-  -- The cursor check is `type(cursor) == "string"`, not a truthiness test:
-  -- KOReader's rapidjson decodes JSON null to a lightuserdata sentinel, so
-  -- `if res.next_cursor then` is TRUE on the last page (see blocktree.lua).
   local function list_children(block_id)
-    local kids, cursor = {}, nil
-    while true do
-      local res, reason, failed = request(function()
-        return api:getBlockChildren(block_id, cursor)
-      end)
-      if not res then return nil, reason, failed end
-
-      for _, block in ipairs(type(res.results) == "table" and res.results or {}) do
-        local kind = type(block) == "table" and KINDS[block.type]
-        if kind and block.id ~= nil then
-          kids[#kids + 1] = {
-            kind = kind,
-            id = block.id,
-            title = title_of(block),
-            last_edited = block.last_edited_time,
-            has_children = block.has_children,
-          }
-        end
-      end
-
-      cursor = res.next_cursor
-      if type(cursor) ~= "string" or cursor == "" then cursor = nil end
-      if res.has_more ~= true or not cursor then break end
-    end
-    return kids
+    return PageTree.listChildren(api, block_id, request)
   end
 
   -- Root: its own title and timestamp need the one GET /v1/pages request.
@@ -261,7 +298,7 @@ function PageTree.walk(api, storage, root_id, opts)
         short_names = short_names or storage:resolveOrderedFilenames(kids, "", db_budget)
         name = short_names[kid.id]
       end
-      if excluded[kid.id] then
+      if excluded[id_key(kid.id)] then
         meta.excluded[#meta.excluded + 1] = { id = kid.id, title = kid.title, path = dir .. "/" .. name }
       elseif visited[kid.id] then
         meta.duplicates[#meta.duplicates + 1] = kid.id
