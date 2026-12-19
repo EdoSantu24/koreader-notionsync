@@ -172,14 +172,16 @@ local HEX32 = string.rep("%x", 32)
 
 -- The page id an inline link points at, if it points into Notion at all.
 -- Notion writes a link to another page of the workspace as "/<id>" (sometimes
--- with a "#block" fragment) or as a notion.so / notion.site URL whose last
--- path segment ends in the id, after a title slug. Anything else is a link to
--- the outside world and is never touched.
+-- with a "#block" fragment) or as a notion.so / notion.site / notion.com URL
+-- whose last path segment ends in the id, after a title slug if any (the API
+-- returned https://app.notion.com/p/<id> on the device, 2026-12-19). Anything
+-- else is a link to the outside world and is never touched.
 local function notion_target(href)
     if type(href) ~= "string" then return nil end
     local path = href:gsub("[?#].*$", "")
     local internal = path:sub(1, 1) == "/"
         or path:find("^https?://[%w%.%-]*notion%.so/")
+        or path:find("^https?://[%w%.%-]*notion%.com/")
         or path:find("^https?://[%w%.%-]*notion%.site/")
     if not internal then return nil end
     local last = path:match("([^/]+)/?$")

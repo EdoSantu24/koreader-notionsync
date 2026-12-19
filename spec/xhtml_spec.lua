@@ -889,6 +889,8 @@ describe("book_links", function()
             "https://www.notion.so/Foundation-" .. FOUND_KEY,
             "https://www.notion.so/workspace/Foundation-" .. FOUND_KEY .. "?pvs=4",
             "https://team.notion.site/Foundation-" .. FOUND_KEY,
+            -- What the API returned on the device (2026-12-19).
+            "https://app.notion.com/p/" .. FOUND_KEY,
         } do
             local out = in_book({ block("paragraph", { rich_text = rt("see", nil, href) }) })
             assert_contains(out, '<a href="c003.xhtml">see</a>', href)
